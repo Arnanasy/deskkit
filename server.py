@@ -32,6 +32,7 @@ from tools_video import (
     convert_subtitle, export_video_frames, ffmpeg_bins, has_nvenc, probe_video,
     video_tasks,
 )
+from lan_share import allow_firewall_rule, lan_share
 
 IS_FROZEN = getattr(sys, 'frozen', False)
 APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
@@ -278,8 +279,9 @@ class ToolboxHandler(BaseHTTPRequestHandler):
                     break
                 left -= len(chunk)
 
-    def _serve_video_thumb(self, path_str):
-        """使用 FFmpeg 抽取视频封面帧（兼容 HEVC/MKV 等浏览器无法直接播放的格式）。"""
+    def _serve_video_thumb(self, path_str, at_sec=None):
+        """使用 FFmpeg 抽取视频指定时间点画面帧（兼容 HEVC/MKV 等浏览器无法直接播放的格式）。"""
+        import math
         import subprocess
         target = Path(path_str).resolve()
         if not self._can_preview(target) or not target.is_file():
@@ -289,22 +291,32 @@ class ToolboxHandler(BaseHTTPRequestHandler):
         if not ffmpeg:
             self._send_json({'error': '未找到 ffmpeg'}, 500)
             return
+
+        seek_sec = 1.0
+        if at_sec is not None and str(at_sec).strip() != '':
+            try:
+                parsed = float(at_sec)
+                if math.isfinite(parsed):
+                    seek_sec = max(0.0, min(parsed, 86400.0))
+            except (TypeError, ValueError):
+                seek_sec = 1.0
+
         no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         if not _THUMB_SEM.acquire(timeout=10):
             self._send_json({'error': '缩略图生成繁忙，请稍后重试'}, 429)
             return
         try:
             run = subprocess.run(
-                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-ss', '00:00:01', '-i', str(target),
-                 '-frames:v', '1', '-vf', 'scale=480:-2,format=yuvj420p', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-ss', f'{seek_sec:.3f}', '-i', str(target),
+                 '-frames:v', '1', '-vf', 'scale=640:-2,format=yuvj420p', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
                 capture_output=True, timeout=8, creationflags=no_win,
             )
             data = run.stdout
-            if not data:
-                # 短视频不足 1 秒时回退取第 0 秒首帧
+            if not data and seek_sec > 0:
+                # 短视频不足目标秒数时回退取第 0 秒首帧
                 run = subprocess.run(
                     [ffmpeg, '-hide_banner', '-loglevel', 'error', '-i', str(target),
-                     '-frames:v', '1', '-vf', 'scale=480:-2,format=yuvj420p', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+                     '-frames:v', '1', '-vf', 'scale=640:-2,format=yuvj420p', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
                     capture_output=True, timeout=8, creationflags=no_win,
                 )
                 data = run.stdout
@@ -383,7 +395,8 @@ class ToolboxHandler(BaseHTTPRequestHandler):
 
                 if path == '/api/video/thumb':
                     file_path = qs.get('path', [''])[0]
-                    self._serve_video_thumb(file_path)
+                    at_sec = qs.get('at', [None])[0]
+                    self._serve_video_thumb(file_path, at_sec=at_sec)
                     return
 
                 if path.startswith('/api/video/task/'):
@@ -393,6 +406,12 @@ class ToolboxHandler(BaseHTTPRequestHandler):
                         self._send_json({'error': '任务不存在'}, 404)
                     else:
                         self._send_json(task)
+                    return
+
+                if path == '/api/share/status':
+                    check_fw = qs.get('fw', ['0'])[0] == '1'
+                    auto_ip = qs.get('auto_ip', ['0'])[0] == '1'
+                    self._send_json(lan_share.status(check_firewall=check_fw, auto_ip=auto_ip))
                     return
 
                 self._send_json({'error': '未知接口'}, 404)
@@ -406,8 +425,9 @@ class ToolboxHandler(BaseHTTPRequestHandler):
             self._send_json({'error': '服务内部处理失败，详情已记录至本地日志'}, 500)
 
     def _active_protected_paths(self):
-        """汇总视频队列及当前正在处理的同步请求所引用的本地路径，防并发清理误删。"""
+        """汇总视频队列、手机快传分享列表及当前正在处理的同步请求所引用的本地路径，防并发清理误删。"""
         protected = set(video_tasks.active_input_paths())
+        protected.update(lan_share.shared_paths())
         lock = getattr(self.server, 'in_use_lock', None)
         counter = getattr(self.server, 'in_use_paths', None)
         if lock is not None and counter is not None:
@@ -547,6 +567,7 @@ class ToolboxHandler(BaseHTTPRequestHandler):
                 return
 
             if path == '/api/shutdown':
+                lan_share.stop()
                 video_tasks.cancel_all()
                 cleanup_old_uploads(max_age_seconds=0)
                 self.close_connection = True
@@ -754,6 +775,46 @@ class ToolboxHandler(BaseHTTPRequestHandler):
                     data.get('items', []),
                 )
                 self._send_json(res)
+                return
+
+            # ---- 局域网手机快传（本机管理端） ----
+            if path == '/api/share/start':
+                st = lan_share.start(preferred_ip=data.get('ip') or None)
+                st['firewall_allowed'] = st.get('firewall_allowed') if 'firewall_allowed' in st else lan_share.status(refresh_ips=False, check_firewall=True)['firewall_allowed']
+                self._send_json(st)
+                return
+
+            if path == '/api/share/stop':
+                self._send_json(lan_share.stop())
+                return
+
+            if path == '/api/share/select-ip':
+                self._send_json(lan_share.select_ip(data.get('ip', '')))
+                return
+
+            if path == '/api/share/firewall':
+                self._send_json(allow_firewall_rule())
+                return
+
+            if path == '/api/share/add-files':
+                self._send_json(lan_share.add_shared_files(self._require_files(data.get('paths', []))))
+                return
+
+            if path == '/api/share/remove-file':
+                self._send_json(lan_share.remove_shared_file(data.get('id', '')))
+                return
+
+            if path == '/api/share/clear-files':
+                self._send_json(lan_share.clear_shared_files())
+                return
+
+            if path == '/api/share/send-text':
+                lan_share.add_message('pc', data.get('text', ''))
+                self._send_json(lan_share.status(refresh_ips=False))
+                return
+
+            if path == '/api/share/clear-messages':
+                self._send_json(lan_share.clear_messages())
                 return
 
             self._send_json({'error': '未知接口'}, 404)

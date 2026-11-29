@@ -7,11 +7,13 @@ const PAGE_META = {
   pdf: ['PDF 工坊', '纯本地 PDF↔Word、合并、拆分、删页、旋转、转图、压缩与 AES-256 加密解锁'],
   text: ['文本与杂项', '文本统计、JSON、离线二维码、强密码、双向时间戳、批量重命名、乱码修复与文件哈希'],
   calc: ['计算与换算', '无广告房贷提前还款（等额本息/本金双方案对比）、复利定投、日期推算与色值换算'],
+  share: ['手机快传', '手机免装 App，微信/相机扫一扫局域网直传原图、大视频与文字（不走云端）'],
 };
 
 const state = {
   outputDir: '',
   videoPath: '',
+  videoDuration: 0,
   videoTasks: [],
   videoQueuePoll: null,
   videoMergeFiles: [],
@@ -229,28 +231,38 @@ $('#btn-theme').onclick = () => {
   localStorage.setItem('toolbox-theme', next);
 };
 
+function activatePanel(id) {
+  if (!PAGE_META[id]) return;
+  $$('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.panel === id));
+  $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${id}`));
+  $('#page-title').textContent = PAGE_META[id][0];
+  $('#page-desc').textContent = PAGE_META[id][1];
+  if (id === 'share' && typeof refreshShareStatus === 'function') {
+    refreshShareStatus(true);
+  }
+}
+
+function activateSubtab(groupName, subId) {
+  const group = document.querySelector(`.subtabs[data-group="${groupName}"]`);
+  if (!group) return;
+  const tabs = group.querySelectorAll('.subtab');
+  tabs.forEach((t) => t.classList.toggle('active', t.dataset.sub === subId));
+  const parent = group.parentElement;
+  parent.querySelectorAll(':scope > .subpanel').forEach((sp) => {
+    sp.classList.toggle('active', sp.id === subId);
+  });
+  if (groupName === 'pdf') $('#pdf-result').innerHTML = '';
+  if (groupName === 'image') $('#img-result').innerHTML = '';
+}
+
 $$('.nav-btn').forEach((btn) => {
-  btn.onclick = () => {
-    const id = btn.dataset.panel;
-    $$('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${id}`));
-    $('#page-title').textContent = PAGE_META[id][0];
-    $('#page-desc').textContent = PAGE_META[id][1];
-  };
+  btn.onclick = () => activatePanel(btn.dataset.panel);
 });
 
 $$('.subtabs').forEach((group) => {
-  const tabs = group.querySelectorAll('.subtab');
-  tabs.forEach((tab) => {
-    tab.onclick = () => {
-      tabs.forEach((t) => t.classList.toggle('active', t === tab));
-      const parent = group.parentElement;
-      parent.querySelectorAll(':scope > .subpanel').forEach((sp) => {
-        sp.classList.toggle('active', sp.id === tab.dataset.sub);
-      });
-      if (group.dataset.group === 'pdf') $('#pdf-result').innerHTML = '';
-      if (group.dataset.group === 'image') $('#img-result').innerHTML = '';
-    };
+  const groupName = group.dataset.group;
+  group.querySelectorAll('.subtab').forEach((tab) => {
+    tab.onclick = () => activateSubtab(groupName, tab.dataset.sub);
   });
 });
 
@@ -294,6 +306,7 @@ async function loadVideo(path) {
     const info = await api('/api/video/probe', { path });
     if (prevPath && prevPath !== info.path) releaseTempUploads([prevPath]);
     state.videoPath = info.path;
+    state.videoDuration = Number(info.duration) || 0;
     $('#video-probe-box').style.display = 'block';
     $('#video-action-card').style.display = 'block';
     $('#v-frames-result').innerHTML = '';
@@ -327,6 +340,7 @@ async function loadVideo(path) {
     thumb.src = `/api/video/thumb?path=${encodeURIComponent(info.path)}&token=${encodeURIComponent(API_TOKEN)}&t=${Date.now()}`;
     $('#v-src-preview').innerHTML = '';
     $('#btn-video-preview').textContent = '▶ 预览原视频';
+    if (typeof syncTrimStudio === 'function') syncTrimStudio(info);
   } catch (e) {
     if (path && path !== prevPath) releaseTempUploads([path]);
     toast(e.message);
@@ -348,6 +362,8 @@ $('#btn-video-preview').onclick = () => {
 function clearVideo() {
   const prevPath = state.videoPath;
   state.videoPath = '';
+  state.videoDuration = 0;
+  if (typeof resetTrimStudio === 'function') resetTrimStudio();
   $('#video-probe-box').style.display = 'none';
   $('#video-action-card').style.display = 'none';
   $('#v-frames-result').innerHTML = '';
@@ -1096,6 +1112,35 @@ function updateTextStats() {
   $('#st-lines').textContent = v ? v.split(/\r?\n/).length : 0;
 }
 $('#tc-input').oninput = updateTextStats;
+function stripMarkdownText(raw) {
+  let text = String(raw || '').replace(/\r\n?/g, '\n');
+  // 1. 去掉围栏代码块开关行（如 ```python / ``` / ~~~），保留代码正文
+  text = text.replace(/^\s*(?:```|~~~)[^\n]*\n?/gm, '');
+  // 2. 去掉纯分隔线（--- / *** / ___）
+  text = text.replace(/^\s*(?:[-*_]\s*){3,}$/gm, '');
+  // 3. 去掉表格对齐分隔行（| --- | :--- |）
+  text = text.replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/gm, '');
+  // 4. 去掉标题行首 #、引用行首 >、无序列表行首 - / * / +（含任务框）
+  text = text.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '');
+  text = text.replace(/^[ \t]*(?:>[ \t]?)+/gm, '');
+  text = text.replace(/^([ \t]*)[-*+][ \t]+(?:\[[ xX]\][ \t]+)?/gm, '$1');
+  // 5. 图片与链接转可读纯文本：![说明](url) -> 说明；[文字](url) -> 文字
+  text = text.replace(/!\[([^\]]*)\]\([^)\n]+\)/g, '$1');
+  text = text.replace(/\[([^\]]+)\]\([^)\n]+\)/g, '$1');
+  // 6. 去掉行内代码反引号、粗斜体、加粗、斜体、删除线
+  text = text.replace(/`{1,3}([^`\n]+?)`{1,3}/g, '$1');
+  text = text.replace(/(\*{3}|_{3})([^\n]+?)\1/g, '$2');
+  text = text.replace(/(\*{2}|_{2})([^\n]+?)\1/g, '$2');
+  text = text.replace(/~~([^\n]+?)~~/g, '$1');
+  text = text.replace(/(^|[^\w*])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=[^\w*]|$)/g, '$1$2');
+  // 7. 去掉 Markdown 转义反斜杠（如 \* \- \#）与表格竖线
+  text = text.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, '$1');
+  text = text.replace(/^\s*\|(.+)\|\s*$/gm, (_, inner) => inner.split('|').map((c) => c.trim()).join('  '));
+  // 8. 清理行尾空格与过多空行
+  text = text.replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n');
+  return text.trim();
+}
+
 $$('[data-tact]').forEach((b) => {
   b.onclick = () => {
     const el = $('#tc-input');
@@ -1105,6 +1150,10 @@ $$('[data-tact]').forEach((b) => {
     else if (act === 'trim') el.value = lines.map((l) => l.trim()).join('\n');
     else if (act === 'noblank') el.value = lines.filter((l) => l.trim() !== '').join('\n');
     else if (act === 'sort') el.value = lines.sort((a, b2) => a.localeCompare(b2, 'zh-CN')).join('\n');
+    else if (act === 'strip-md') {
+      el.value = stripMarkdownText(el.value);
+      toast('已清除 Markdown 排版符号');
+    }
     else if (act === 'clear') el.value = '';
     else if (act === 'copy') copyText(el.value, '已复制到剪贴板');
     updateTextStats();
@@ -1745,3 +1794,1075 @@ function updateColor(hex) {
 $('#col-pick').oninput = (e) => updateColor(e.target.value);
 $('#col-hex').oninput = (e) => updateColor(e.target.value);
 updateColor('#2563eb');
+
+// ==================== 6. 视频裁剪可视化预览与双滑块选段（借鉴 LosslessCut） ====================
+const trimState = {
+  duration: 0,
+  start: 0,
+  end: 0,
+  cur: 0,
+  segmentPlaying: false,
+  fallbackMode: false,
+  thumbTimer: null,
+};
+
+function fmtTrimClock(sec) {
+  const totalTenths = Math.round(Math.max(0, Number(sec) || 0) * 10);
+  const totalWhole = Math.floor(totalTenths / 10);
+  const tenth = totalTenths % 10;
+  const h = Math.floor(totalWhole / 3600);
+  const m = Math.floor((totalWhole % 3600) / 60);
+  const s = totalWhole % 60;
+  const pad = (x) => String(x).padStart(2, '0');
+  const base = `${pad(h)}:${pad(m)}:${pad(s)}`;
+  return tenth > 0 ? `${base}.${tenth}` : base;
+}
+
+function parseTrimInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const parts = s.split(':');
+  if (parts.length > 3) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => Number.isNaN(n) || !Number.isFinite(n) || n < 0)) return null;
+  if (nums.length === 1) return nums[0];
+  if (nums.length === 2) return nums[0] * 60 + nums[1];
+  return nums[0] * 3600 + nums[1] * 60 + nums[2];
+}
+
+function requestTrimFallbackFrame(sec) {
+  if (!state.videoPath) return;
+  clearTimeout(trimState.thumbTimer);
+  trimState.thumbTimer = setTimeout(() => {
+    if (!state.videoPath || !trimState.fallbackMode) return;
+    const img = $('#vtrim-frame-img');
+    const at = Math.max(0, Number(sec) || 0).toFixed(2);
+    img.src = `/api/video/thumb?path=${encodeURIComponent(state.videoPath)}&at=${at}&token=${encodeURIComponent(API_TOKEN)}&t=${Date.now()}`;
+  }, 160);
+}
+
+function showTrimFallback(show, tipText = '') {
+  trimState.fallbackMode = Boolean(show);
+  const video = $('#vtrim-video');
+  const fb = $('#vtrim-fallback');
+  if (!video || !fb) return;
+  video.style.display = show ? 'none' : 'block';
+  fb.style.display = show ? 'block' : 'none';
+  if (tipText) $('#vtrim-fallback-tip').textContent = tipText;
+}
+
+function renderTrimTimeline(syncInputs = true) {
+  const dur = trimState.duration;
+  const rs = $('#vtrim-range-start');
+  const re = $('#vtrim-range-end');
+  const fill = $('#vtrim-fill');
+  if (!rs || !re || !fill) return;
+
+  if (dur <= 0) {
+    rs.disabled = true;
+    re.disabled = true;
+    fill.style.left = '0%';
+    fill.style.width = '100%';
+    $('#vtrim-dur-badge').textContent = '选中时长：—';
+    $('#vtrim-label-start').textContent = '起点 00:00:00';
+    $('#vtrim-label-cur').textContent = '当前 00:00:00';
+    $('#vtrim-label-end').textContent = '终点 —';
+    return;
+  }
+
+  rs.disabled = false;
+  re.disabled = false;
+  rs.value = String(trimState.start);
+  re.value = String(trimState.end);
+
+  const leftPct = Math.max(0, Math.min(100, (trimState.start / dur) * 100));
+  const rightPct = Math.max(leftPct, Math.min(100, (trimState.end / dur) * 100));
+  fill.style.left = `${leftPct}%`;
+  fill.style.width = `${Math.max(0.5, rightPct - leftPct)}%`;
+
+  const selDur = Math.max(0, trimState.end - trimState.start);
+  $('#vtrim-dur-badge').textContent = `选中时长：${fmtTrimClock(selDur)}`;
+  $('#vtrim-label-start').textContent = `起点 ${fmtTrimClock(trimState.start)}`;
+  $('#vtrim-label-cur').textContent = `当前 ${fmtTrimClock(trimState.cur)}`;
+  $('#vtrim-label-end').textContent = `终点 ${fmtTrimClock(trimState.end)}`;
+
+  if (syncInputs) {
+    $('#vtrim-start').value = fmtTrimClock(trimState.start);
+    $('#vtrim-end').value = Math.abs(trimState.end - dur) < 0.05 ? '' : fmtTrimClock(trimState.end);
+  }
+}
+
+function seekTrimPreview(sec) {
+  const dur = trimState.duration;
+  const target = dur > 0 ? Math.max(0, Math.min(dur, sec)) : Math.max(0, sec);
+  trimState.cur = target;
+  $('#vtrim-label-cur').textContent = `当前 ${fmtTrimClock(target)}`;
+  const video = $('#vtrim-video');
+  if (!trimState.fallbackMode && video && video.readyState >= 1) {
+    try { video.currentTime = target; } catch (_) {}
+  } else if (trimState.fallbackMode) {
+    requestTrimFallbackFrame(target);
+  }
+}
+
+function resetTrimStudio() {
+  clearTimeout(trimState.thumbTimer);
+  trimState.duration = 0;
+  trimState.start = 0;
+  trimState.end = 0;
+  trimState.cur = 0;
+  trimState.segmentPlaying = false;
+  trimState.fallbackMode = false;
+  const video = $('#vtrim-video');
+  if (video) {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
+  const img = $('#vtrim-frame-img');
+  if (img) img.removeAttribute('src');
+  $('#vtrim-start').value = '';
+  $('#vtrim-end').value = '';
+  $('#btn-vtrim-play-seg').textContent = '▶ 试播选段';
+  showTrimFallback(false);
+  renderTrimTimeline(false);
+}
+
+function syncTrimStudio(info) {
+  resetTrimStudio();
+  const dur = Math.max(0, Number(info.duration) || 0);
+  trimState.duration = dur;
+  trimState.start = 0;
+  trimState.end = dur;
+  trimState.cur = 0;
+
+  const step = dur <= 30 ? '0.1' : (dur <= 300 ? '0.5' : '1');
+  const rs = $('#vtrim-range-start');
+  const re = $('#vtrim-range-end');
+  rs.min = '0';
+  re.min = '0';
+  rs.max = String(dur || 100);
+  re.max = String(dur || 100);
+  rs.step = step;
+  re.step = step;
+
+  const video = $('#vtrim-video');
+  const vcodec = (info.video_codec || '').toLowerCase();
+  const ext = (info.name || '').split('.').pop().toLowerCase();
+  const browserNativeLikely = ['mp4', 'm4v', 'webm', 'mov'].includes(ext) && ['h264', 'vp8', 'vp9', 'av1', '无'].includes(vcodec);
+  if (browserNativeLikely) {
+    showTrimFallback(false);
+    video.src = previewUrl(info.path);
+  } else {
+    showTrimFallback(true, '原视频编码/容器暂不支持网页直播，已自动切换为 FFmpeg 逐帧预览（拖动滑块可看画面）');
+    requestTrimFallbackFrame(Math.min(1, dur * 0.1));
+  }
+  renderTrimTimeline(true);
+}
+
+function initTrimStudio() {
+  const video = $('#vtrim-video');
+  const rs = $('#vtrim-range-start');
+  const re = $('#vtrim-range-end');
+  if (!video || !rs || !re) return;
+
+  video.addEventListener('error', () => {
+    if (!state.videoPath) return;
+    showTrimFallback(true, '浏览器无法解码此视频流，已自动切换为 FFmpeg 逐帧预览（拖动滑块可看画面）');
+    requestTrimFallbackFrame(trimState.cur || trimState.start || 0);
+  });
+
+  video.addEventListener('timeupdate', () => {
+    trimState.cur = video.currentTime || 0;
+    $('#vtrim-label-cur').textContent = `当前 ${fmtTrimClock(trimState.cur)}`;
+    if (trimState.segmentPlaying && trimState.end > 0 && trimState.cur >= trimState.end) {
+      video.pause();
+      trimState.segmentPlaying = false;
+      $('#btn-vtrim-play-seg').textContent = '▶ 试播选段';
+    }
+  });
+
+  video.addEventListener('pause', () => {
+    if (trimState.segmentPlaying) {
+      trimState.segmentPlaying = false;
+      $('#btn-vtrim-play-seg').textContent = '▶ 试播选段';
+    }
+  });
+
+  rs.addEventListener('input', () => {
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+    const minGap = Math.min(0.5, dur * 0.05);
+    let val = Number(rs.value);
+    if (val > trimState.end - minGap) val = Math.max(0, trimState.end - minGap);
+    trimState.start = val;
+    renderTrimTimeline(true);
+    seekTrimPreview(val);
+  });
+
+  re.addEventListener('input', () => {
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+    const minGap = Math.min(0.5, dur * 0.05);
+    let val = Number(re.value);
+    if (val < trimState.start + minGap) val = Math.min(dur, trimState.start + minGap);
+    trimState.end = val;
+    renderTrimTimeline(true);
+    seekTrimPreview(val);
+  });
+
+  const syncFromInputs = () => {
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+    const minGap = Math.min(0.5, dur * 0.05);
+    const sVal = parseTrimInput($('#vtrim-start').value);
+    const eRaw = $('#vtrim-end').value.trim();
+    const eVal = eRaw ? parseTrimInput(eRaw) : dur;
+    if (sVal !== null) trimState.start = Math.max(0, Math.min(dur - minGap, sVal));
+    if (eVal !== null) trimState.end = Math.max(trimState.start + minGap, Math.min(dur, eVal));
+    renderTrimTimeline(false);
+  };
+  $('#vtrim-start').addEventListener('change', () => { syncFromInputs(); seekTrimPreview(trimState.start); });
+  $('#vtrim-end').addEventListener('change', () => { syncFromInputs(); seekTrimPreview(trimState.end); });
+
+  $('#btn-vtrim-set-start').onclick = () => {
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+    const minGap = Math.min(0.5, dur * 0.05);
+    const cur = trimState.fallbackMode ? trimState.cur : (video.currentTime || 0);
+    trimState.start = Math.max(0, Math.min(trimState.end - minGap, cur));
+    renderTrimTimeline(true);
+    toast(`已设起点：${fmtTrimClock(trimState.start)}`);
+  };
+
+  $('#btn-vtrim-set-end').onclick = () => {
+    const dur = trimState.duration;
+    if (dur <= 0) return;
+    const minGap = Math.min(0.5, dur * 0.05);
+    const cur = trimState.fallbackMode ? trimState.cur : (video.currentTime || 0);
+    trimState.end = Math.min(dur, Math.max(trimState.start + minGap, cur));
+    renderTrimTimeline(true);
+    toast(`已设终点：${fmtTrimClock(trimState.end)}`);
+  };
+
+  $('#btn-vtrim-play-seg').onclick = () => {
+    if (trimState.fallbackMode) {
+      toast('当前视频编码需转码后才能实时试播，可先拖动滑块查看起点/终点画面');
+      return;
+    }
+    if (trimState.segmentPlaying) {
+      video.pause();
+      trimState.segmentPlaying = false;
+      $('#btn-vtrim-play-seg').textContent = '▶ 试播选段';
+      return;
+    }
+    try { video.currentTime = trimState.start; } catch (_) {}
+    trimState.segmentPlaying = true;
+    $('#btn-vtrim-play-seg').textContent = '⏸ 停止试播';
+    video.play().catch(() => {
+      trimState.segmentPlaying = false;
+      $('#btn-vtrim-play-seg').textContent = '▶ 试播选段';
+    });
+  };
+
+  $('#btn-vtrim-reset').onclick = () => {
+    if (trimState.duration <= 0) return;
+    trimState.start = 0;
+    trimState.end = trimState.duration;
+    renderTrimTimeline(true);
+    seekTrimPreview(0);
+    toast('已重置为整段视频');
+  };
+}
+initTrimStudio();
+
+// ==================== 7. 全局拖拽 / 粘贴智能识别入口（借鉴 DevToys） ====================
+const EXT_GROUPS = {
+  image: new Set(['png', 'jpg', 'jpeg', 'webp', 'heic', 'heif', 'avif', 'bmp', 'tiff', 'tif', 'ico', 'gif']),
+  video: new Set(['mp4', 'mkv', 'mov', 'flv', 'ts', 'avi', 'webm', 'wmv', 'm4v']),
+  subtitle: new Set(['srt', 'vtt', 'ass', 'ssa']),
+  pdf: new Set(['pdf']),
+  word: new Set(['docx', 'doc']),
+  zip: new Set(['zip']),
+  textfile: new Set(['txt', 'csv', 'lrc', 'log', 'json', 'xml', 'html', 'htm', 'md', 'ini', 'yaml', 'yml']),
+};
+
+function classifyExt(fileName) {
+  const ext = (String(fileName || '').split('.').pop() || '').toLowerCase();
+  for (const [kind, set] of Object.entries(EXT_GROUPS)) {
+    if (set.has(ext)) return kind;
+  }
+  return 'other';
+}
+
+function setSmartHint(msg, chips = []) {
+  const box = $('#smart-hint');
+  if (!box) return;
+  if (!msg) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'flex';
+  box.innerHTML = `<span>${escHtml(msg)}</span>`;
+  chips.forEach(({ label, onClick }) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'smart-chip';
+    btn.textContent = label;
+    btn.onclick = onClick;
+    box.appendChild(btn);
+  });
+}
+
+function transferSinglePdfTarget(targetSub, metaSel, clearSel, getter, setter, labelText) {
+  const activePath = getter();
+  if (!activePath) return toast('当前没有待处理的 PDF');
+  const holders = [
+    ['pdf-edit', () => state.pdfEditPath, (v) => { state.pdfEditPath = v; }, '#pdf-edit-meta', '#btn-pdf-edit-clear'],
+    ['pdf-word', () => state.p2wPath, (v) => { state.p2wPath = v; }, '#p2w-meta', '#btn-p2w-clear'],
+    ['pdf-to-img', () => state.pdfImgPath, (v) => { state.pdfImgPath = v; }, '#pdf-img-meta', '#btn-pdf-img-clear'],
+    ['pdf-compress', () => state.pdfCompPath, (v) => { state.pdfCompPath = v; }, '#pdf-comp-meta', '#btn-pdf-comp-clear'],
+    ['pdf-protect', () => state.pdfProtPath, (v) => { state.pdfProtPath = v; }, '#pdf-prot-meta', '#btn-pdf-prot-clear'],
+  ];
+  let activeMeta = activePath.split(/[\\/]/).pop();
+  holders.forEach(([sub, g, s, mSel, cSel]) => {
+    if (sub === targetSub) return;
+    if (g() === activePath) {
+      activeMeta = $(mSel).textContent || activeMeta;
+      s('');
+      $(mSel).textContent = '';
+      $(cSel).style.display = 'none';
+    }
+  });
+  const prevTarget = getter();
+  if (prevTarget && prevTarget !== activePath) releaseTempUploads([prevTarget]);
+  setter(activePath);
+  $(metaSel).textContent = activeMeta;
+  $(clearSel).style.display = 'inline-flex';
+  activatePanel('pdf');
+  activateSubtab('pdf', targetSub);
+  toast(`已带入「${labelText}」`);
+}
+
+async function smartRouteEntries(entries) {
+  if (!entries || !entries.length) return;
+  const firstKind = classifyExt(entries[0].name);
+  const allSameKind = entries.every((e) => classifyExt(e.name) === firstKind);
+  const kind = allSameKind ? firstKind : 'other';
+
+  if (kind === 'image') {
+    entries.forEach((it) => state.imageFiles.push(it));
+    refreshImgList();
+    activatePanel('image');
+    activateSubtab('image', 'img-convert');
+    setSmartHint(`⚡ 已识别 ${entries.length} 张图片 → 已带入「图片工坊」`, [
+      {
+        label: '改为「多图合 PDF」',
+        onClick: () => {
+          const moved = state.imageFiles.splice(0, state.imageFiles.length);
+          moved.forEach((it) => state.pdfFromImgFiles.push(it));
+          refreshImgList();
+          refreshPfi();
+          activatePanel('pdf');
+          activateSubtab('pdf', 'pdf-from-img');
+          setSmartHint(`⚡ 已将 ${moved.length} 张图片转入「PDF 工坊 · 多图合 PDF」`);
+        },
+      },
+      { label: '去「拼长图 / 宫格」', onClick: () => activateSubtab('image', 'img-stitch') },
+      { label: '去「长图分割 / 九宫格」', onClick: () => activateSubtab('image', 'img-split') },
+    ]);
+    return;
+  }
+
+  if (kind === 'video') {
+    if (entries.length === 1) {
+      activatePanel('video');
+      await loadVideo(entries[0].path);
+      setSmartHint(`⚡ 已识别视频「${entries[0].name}」→ 已载入「视频工坊」`, [
+        { label: '去「时间裁剪」', onClick: () => activateSubtab('video', 'v-trim') },
+        { label: '去「压小体积」', onClick: () => activateSubtab('video', 'v-compress') },
+        { label: '去「提取音频」', onClick: () => activateSubtab('video', 'v-audio') },
+        { label: '去「转 GIF」', onClick: () => activateSubtab('video', 'v-gif') },
+      ]);
+    } else {
+      entries.forEach((it) => state.videoMergeFiles.push(it));
+      refreshVideoMerge();
+      activatePanel('video');
+      activateSubtab('video-extra', 'v-merge');
+      setSmartHint(`⚡ 已识别 ${entries.length} 个视频 → 已加入「合并多个视频」队列`);
+    }
+    return;
+  }
+
+  if (kind === 'subtitle') {
+    const f = entries[0];
+    setVideoSub(f.path, f.name, f.size || 0);
+    activatePanel('video');
+    activateSubtab('video-extra', 'v-sub');
+    setSmartHint(`⚡ 已识别字幕「${f.name}」→ 已带入「字幕格式互转」`);
+    return;
+  }
+
+  if (kind === 'pdf') {
+    if (entries.length === 1) {
+      const f = entries[0];
+      try {
+        await loadSinglePdf(f.path, $('#pdf-edit-meta'), $('#btn-pdf-edit-clear'), (p) => { state.pdfEditPath = p; }, () => state.pdfEditPath);
+        activatePanel('pdf');
+        activateSubtab('pdf', 'pdf-edit');
+        const curPath = () => state.pdfEditPath || state.p2wPath || state.pdfImgPath || state.pdfCompPath || state.pdfProtPath;
+        setSmartHint(`⚡ 已识别 PDF「${f.name}」→ 已带入「提取 / 删页 / 旋转 / 拆分」`, [
+          {
+            label: '改为「PDF → Word」',
+            onClick: () => transferSinglePdfTarget('pdf-word', '#p2w-meta', '#btn-p2w-clear', () => state.p2wPath || curPath(), (p) => { state.p2wPath = p; }, 'PDF → Word'),
+          },
+          {
+            label: '改为「PDF 转图片」',
+            onClick: () => transferSinglePdfTarget('pdf-to-img', '#pdf-img-meta', '#btn-pdf-img-clear', () => state.pdfImgPath || curPath(), (p) => { state.pdfImgPath = p; }, 'PDF 转图片'),
+          },
+          {
+            label: '改为「PDF 压缩」',
+            onClick: () => transferSinglePdfTarget('pdf-compress', '#pdf-comp-meta', '#btn-pdf-comp-clear', () => state.pdfCompPath || curPath(), (p) => { state.pdfCompPath = p; }, 'PDF 压缩'),
+          },
+          {
+            label: '改为「加密 / 解锁」',
+            onClick: () => transferSinglePdfTarget('pdf-protect', '#pdf-prot-meta', '#btn-pdf-prot-clear', () => state.pdfProtPath || curPath(), (p) => { state.pdfProtPath = p; }, '加密 / 解锁'),
+          },
+        ]);
+      } catch (err) {
+        releaseTempUploads([f.path]);
+        toast(err.message);
+      }
+    } else {
+      entries.forEach((it) => state.pdfMergeFiles.push(it));
+      refreshPdfMerge();
+      activatePanel('pdf');
+      activateSubtab('pdf', 'pdf-merge');
+      setSmartHint(`⚡ 已识别 ${entries.length} 个 PDF → 已加入「多 PDF 合并」`);
+    }
+    return;
+  }
+
+  if (kind === 'word') {
+    const f = entries[0];
+    setW2pFile(f.path, f.name, f.size || 0);
+    activatePanel('pdf');
+    activateSubtab('pdf', 'pdf-word');
+    setSmartHint(`⚡ 已识别 Word 文档「${f.name}」→ 已带入「Word → PDF」`);
+    return;
+  }
+
+  if (kind === 'zip') {
+    const f = entries[0];
+    setZipFixFile(f.path, f.name, f.size || 0);
+    activatePanel('text');
+    activateSubtab('text', 't-fix');
+    setSmartHint(`⚡ 已识别 ZIP 压缩包「${f.name}」→ 已带入「ZIP 中文文件名乱码修复」`, [
+      { label: '改为「计算文件哈希」', onClick: () => { activateSubtab('text', 't-hash'); runFileHash(f.path); } },
+    ]);
+    return;
+  }
+
+  if (kind === 'textfile') {
+    const f = entries[0];
+    setTxtFixFile(f.path, f.name, f.size || 0);
+    activatePanel('text');
+    activateSubtab('text', 't-fix');
+    setSmartHint(`⚡ 已识别文本文件「${f.name}」→ 已带入「文本 / CSV 编码乱码修复」`, [
+      { label: '改为「计算文件哈希」', onClick: () => { activateSubtab('text', 't-hash'); runFileHash(f.path); } },
+    ]);
+    return;
+  }
+
+  // 其他类型或混合类型文件：直接带入哈希校验
+  const f = entries[0];
+  activatePanel('text');
+  activateSubtab('text', 't-hash');
+  await runFileHash(f.path);
+  setSmartHint(`⚡ 已识别文件「${f.name}」→ 已跳转「文件哈希校验」并自动算出 MD5 / SHA256`);
+}
+
+function smartRouteText(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return toast('剪贴板里没有文字或文件');
+
+  // 1. JSON 格式
+  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(s);
+      activatePanel('text');
+      activateSubtab('text', 't-json');
+      $('#tj-input').value = JSON.stringify(parsed, null, 2);
+      $('#tj-msg').innerHTML = '<div class="alert alert-ok">⚡ 已自动识别并格式化 JSON</div>';
+      setSmartHint('⚡ 识别为 JSON 数据 → 已自动跳到「JSON 格式化」并完成美化');
+      return;
+    } catch (_) {}
+  }
+
+  // 2. Unix 时间戳（10 位秒或 13 位毫秒）
+  if (/^\d{10}$/.test(s) || /^\d{13}$/.test(s)) {
+    activatePanel('text');
+    activateSubtab('text', 't-time');
+    $('#ts-in').value = s;
+    updateTs();
+    setSmartHint(`⚡ 识别为 ${s.length === 13 ? '毫秒' : '秒'}级 Unix 时间戳 → 已跳到「时间戳转换」`);
+    return;
+  }
+
+  // 3. 日期时间字符串（YYYY-MM-DD / YYYY/MM/DD）
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{1,2}(?::\d{1,2})?)?$/.test(s) && parseLocalDateTimeInput(s)) {
+    activatePanel('text');
+    activateSubtab('text', 't-time');
+    $('#ts-date-in').value = s;
+    updateDateToTs();
+    setSmartHint('⚡ 识别为日期时间 → 已跳到「时间戳转换」');
+    return;
+  }
+
+  // 4. 十六进制颜色值（#RGB 或 #RRGGBB）
+  const col3 = /^#?([0-9a-f]{3})$/i.exec(s);
+  const col6 = /^#?([0-9a-f]{6})$/i.exec(s);
+  if (col6 || col3) {
+    const hex6 = col6 ? `#${col6[1]}` : `#${col3[1][0]}${col3[1][0]}${col3[1][1]}${col3[1][1]}${col3[1][2]}${col3[1][2]}`;
+    activatePanel('calc');
+    activateSubtab('calc', 'c-unit');
+    updateColor(hex6);
+    setSmartHint(`⚡ 识别为颜色色值 ${hex6.toUpperCase()} → 已跳到「颜色格式换算」`);
+    return;
+  }
+
+  // 5. 网址 URL → 离线二维码
+  if (/^https?:\/\/\S+$/i.test(s)) {
+    activatePanel('text');
+    activateSubtab('text', 't-qr');
+    $('#qr-text').value = s;
+    genQR();
+    setSmartHint('⚡ 识别为网址链接 → 已跳到「离线二维码」并自动生成', [
+      { label: '改为「文本统计」', onClick: () => { activateSubtab('text', 't-clean'); $('#tc-input').value = s; updateTextStats(); } },
+    ]);
+    return;
+  }
+
+  // 6. 普通文本 → 文本处理与统计
+  activatePanel('text');
+  activateSubtab('text', 't-clean');
+  $('#tc-input').value = rawText;
+  updateTextStats();
+  const chips = [
+    { label: '生成二维码', onClick: () => { activateSubtab('text', 't-qr'); $('#qr-text').value = s; genQR(); } },
+  ];
+  if (/^\s*(?:[-*+]\s+|#{1,6}\s+|>\s+|```)|\*\*[^*\n]+\*\*/m.test(rawText)) {
+    chips.unshift({
+      label: '✨ 去 Markdown 符号',
+      onClick: () => {
+        $('#tc-input').value = stripMarkdownText($('#tc-input').value);
+        updateTextStats();
+        toast('已清除 Markdown 排版符号');
+      },
+    });
+  }
+  setSmartHint(`⚡ 识别为文本内容（${rawText.length} 字）→ 已带入「文本处理与统计」`, chips);
+}
+
+async function handleSmartBrowserFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  try {
+    toast(files.length > 1 ? `正在导入 ${files.length} 个文件…` : `正在识别导入「${files[0].name}」…`);
+    const uploaded = [];
+    for (const f of files) {
+      uploaded.push(await uploadFile(f));
+    }
+    await smartRouteEntries(uploaded);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function initSmartHub() {
+  const dropEl = $('#smart-drop');
+  if (!dropEl) return;
+
+  setupDropzone(dropEl, handleSmartBrowserFiles);
+
+  $('#btn-smart-pick').onclick = async (e) => {
+    e.stopPropagation();
+    try {
+      const res = await api('/api/pick-files', {
+        title: '选择任意文件（自动识别类型并跳转对应工坊）',
+        filetypes: [['所有支持文件', '*.*']],
+        multiple: true,
+      });
+      if (res.files && res.files.length) {
+        const entries = res.files.map((p) => ({ path: p, name: p.split(/[\\/]/).pop(), size: 0 }));
+        await smartRouteEntries(entries);
+      }
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  $('#btn-smart-paste').onclick = async (e) => {
+    e.stopPropagation();
+    if (navigator.clipboard && navigator.clipboard.read) {
+      try {
+        const items = await navigator.clipboard.read();
+        const imgFiles = [];
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const ext = imgType.split('/')[1] || 'png';
+            imgFiles.push(new File([blob], `clipboard_${Date.now()}.${ext}`, { type: imgType }));
+          }
+        }
+        if (imgFiles.length) {
+          await handleSmartBrowserFiles(imgFiles);
+          return;
+        }
+      } catch (_) {}
+    }
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      try {
+        const txt = await navigator.clipboard.readText();
+        smartRouteText(txt);
+        return;
+      } catch (_) {}
+    }
+    toast('请直接在页面空白处按 Ctrl+V 粘贴文件、截图或文字');
+  };
+
+  document.addEventListener('paste', async (e) => {
+    const active = document.activeElement;
+    if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) {
+      return;
+    }
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const files = Array.from(cd.files || []);
+    if (!files.length && cd.items) {
+      for (const item of Array.from(cd.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      // 截图无有效文件名时自动补全
+      const normalized = files.map((f, idx) => {
+        if (f.name && f.name.includes('.')) return f;
+        const ext = (f.type && f.type.includes('/')) ? f.type.split('/')[1] : 'png';
+        return new File([f], `clipboard_${Date.now()}_${idx}.${ext}`, { type: f.type || 'image/png' });
+      });
+      await handleSmartBrowserFiles(normalized);
+      return;
+    }
+    const text = cd.getData('text/plain');
+    if (text && text.trim()) {
+      e.preventDefault();
+      smartRouteText(text);
+    }
+  });
+}
+initSmartHub();
+
+// ==================== 8. 局域网手机快传（扫码零安装互传） ====================
+const shareState = {
+  active: false,
+  pollTimer: null,
+  lastUrl: '',
+  lastSharedSig: '',
+  lastRxSig: '',
+  lastMsgSig: '',
+  shareDir: '',
+  firewallAllowed: null,
+  firewallBlockedProfiles: [],
+  uploadedTempPaths: new Set(),
+};
+
+function fmtCountdownMin(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function updateSharePoller(active) {
+  if (active && !shareState.pollTimer) {
+    shareState.pollTimer = setInterval(() => {
+      if (!document.hidden && shareState.active) refreshShareStatus(false);
+    }, 1800);
+  } else if (!active && shareState.pollTimer) {
+    clearInterval(shareState.pollTimer);
+    shareState.pollTimer = null;
+  }
+}
+
+function renderShareSharedFiles(items) {
+  const sig = JSON.stringify(items || []);
+  if (sig === shareState.lastSharedSig) return;
+  shareState.lastSharedSig = sig;
+  const box = $('#share-send-list');
+  if (!items || !items.length) {
+    box.innerHTML = '<div class="empty-tip">拖入或选择要发给手机的文件</div>';
+    return;
+  }
+  box.innerHTML = items.map((it) => `
+    <div class="file-item">
+      <div class="row" style="gap:8px; min-width:0; flex:1;">
+        ${it.is_image ? `<img class="thumb-mini" src="${previewUrl(it.path)}" alt="">` : ''}
+        <div style="min-width:0; word-break:break-all;"><strong>${escHtml(it.name)}</strong> <span class="meta">${fmtBytes(it.size)}</span></div>
+      </div>
+      <div class="item-actions">
+        <button class="btn btn-sm js-share-del" data-id="${escHtml(it.id)}" data-path="${escHtml(it.path)}">移除</button>
+      </div>
+    </div>`).join('');
+  box.querySelectorAll('.thumb-mini').forEach((img) => {
+    img.addEventListener('error', () => { img.style.display = 'none'; });
+  });
+  box.querySelectorAll('.js-share-del').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const path = btn.dataset.path;
+        const st = await api('/api/share/remove-file', { id: btn.dataset.id });
+        if (shareState.uploadedTempPaths.has(path)) {
+          shareState.uploadedTempPaths.delete(path);
+          releaseTempUploads([path]);
+        }
+        applyShareStatus(st);
+      } catch (err) { toast(err.message); }
+    };
+  });
+}
+
+function renderShareRxFiles(items) {
+  const sig = JSON.stringify(items || []);
+  if (sig === shareState.lastRxSig) return;
+  shareState.lastRxSig = sig;
+  const box = $('#share-rx-list');
+  if (!items || !items.length) {
+    box.innerHTML = '<div class="empty-tip">手机上传文件后会自动出现在这里</div>';
+    return;
+  }
+  box.innerHTML = '';
+  items.forEach((it) => {
+    const kind = classifyExt(it.name);
+    let jumpLabel = '';
+    if (kind === 'video') jumpLabel = '🎬 去视频工坊';
+    else if (kind === 'image') jumpLabel = '🖼️ 去图片工坊';
+    else if (kind === 'pdf') jumpLabel = '📄 去 PDF 工坊';
+    else if (kind === 'word') jumpLabel = '📄 Word转PDF';
+    else if (kind === 'zip' || kind === 'textfile') jumpLabel = '🔧 去乱码修复';
+
+    const row = document.createElement('div');
+    row.className = 'file-item';
+    row.innerHTML = `
+      <div class="row" style="gap:8px; min-width:0; flex:1;">
+        ${it.is_image ? `<img class="thumb-mini" src="${previewUrl(it.path)}" alt="">` : ''}
+        <div style="min-width:0; word-break:break-all;">
+          <strong>${escHtml(it.name)}</strong>
+          <div class="meta">${fmtBytes(it.size)} · ${escHtml(it.time_str || '')}</div>
+        </div>
+      </div>
+      <div class="item-actions">
+        ${jumpLabel ? `<button class="btn btn-sm btn-primary js-rx-jump">${escHtml(jumpLabel)}</button>` : ''}
+        <button class="btn btn-sm js-rx-open">📂 定位</button>
+      </div>`;
+    const thumb = row.querySelector('.thumb-mini');
+    if (thumb) thumb.addEventListener('error', () => { thumb.style.display = 'none'; });
+    row.querySelector('.js-rx-open').onclick = () => openPath(it.path);
+    const jumpBtn = row.querySelector('.js-rx-jump');
+    if (jumpBtn) {
+      jumpBtn.onclick = () => smartRouteEntries([{ path: it.path, name: it.name, size: it.size }]);
+    }
+    box.appendChild(row);
+  });
+}
+
+function renderShareMessages(items) {
+  const sig = JSON.stringify(items || []);
+  if (sig === shareState.lastMsgSig) return;
+  shareState.lastMsgSig = sig;
+  const box = $('#share-msg-list');
+  if (!items || !items.length) {
+    box.innerHTML = '<div class="empty-tip">暂无文字记录（支持手机发链接/验证码，收到后可直接复制或智能识别）</div>';
+    return;
+  }
+  box.innerHTML = '';
+  items.forEach((m) => {
+    const row = document.createElement('div');
+    row.className = 'file-item';
+    row.style.alignItems = 'flex-start';
+    const who = m.sender === 'phone' ? '📱 手机发来' : '💻 电脑发出';
+    row.innerHTML = `
+      <div style="min-width:0; flex:1;">
+        <div class="meta" style="margin-bottom:3px;">${who} · ${escHtml(m.time_str || '')}</div>
+        <div style="white-space:pre-wrap; word-break:break-word;">${escHtml(m.text)}</div>
+      </div>
+      <div class="item-actions">
+        <button class="btn btn-sm js-msg-copy">📋 复制</button>
+        ${m.sender === 'phone' ? '<button class="btn btn-sm btn-primary js-msg-smart">⚡ 智能使用</button>' : ''}
+      </div>`;
+    row.querySelector('.js-msg-copy').onclick = () => copyText(m.text, '已复制文字');
+    const smartBtn = row.querySelector('.js-msg-smart');
+    if (smartBtn) smartBtn.onclick = () => smartRouteText(m.text);
+    box.appendChild(row);
+  });
+}
+
+function setShareError(msg) {
+  const box = $('#share-err-box');
+  if (!box) return;
+  if (msg) {
+    box.style.display = '';
+    box.textContent = `❌ ${msg}`;
+  } else {
+    box.style.display = 'none';
+    box.textContent = '';
+  }
+}
+
+function applyShareStatus(st) {
+  if (!st) return;
+  shareState.active = Boolean(st.active);
+  shareState.shareDir = st.share_dir || shareState.shareDir;
+  updateSharePoller(shareState.active);
+
+  if (st.active && !st.url) {
+    setShareError('未检测到可用的局域网/热点 IP：请先让电脑连接 Wi-Fi 或手机热点，或开启电脑「Windows 移动热点」后点击「🔄 刷新网卡」。');
+  } else if (Array.isArray(st.ips) && st.ips.filter((x) => !x.virtual).length === 0) {
+    setShareError('当前仅检测到虚拟机/代理网卡，请先连接真实 Wi-Fi 或开启热点后点「🔄 刷新网卡」。');
+  } else {
+    setShareError('');
+  }
+
+  const badge = $('#share-status-badge');
+  const toggleBtn = $('#btn-share-toggle');
+  const liveBox = $('#share-live-box');
+  if (st.active) {
+    badge.className = 'badge badge-ok';
+    badge.textContent = `🟢 运行中 · ${fmtCountdownMin(st.expires_in)} 后自动关闭`;
+    toggleBtn.textContent = '🛑 关闭通道';
+    toggleBtn.className = 'btn btn-danger';
+    liveBox.style.display = 'grid';
+  } else {
+    badge.className = 'badge badge-info';
+    badge.textContent = '未开启（局域网零暴露）';
+    toggleBtn.textContent = '🚀 开启手机快传';
+    toggleBtn.className = 'btn btn-primary';
+    liveBox.style.display = 'none';
+    shareState.lastUrl = '';
+  }
+
+  if (typeof st.firewall_allowed === 'boolean') {
+    shareState.firewallAllowed = st.firewall_allowed;
+  }
+  if (Array.isArray(st.firewall_blocked_profiles)) {
+    shareState.firewallBlockedProfiles = st.firewall_blocked_profiles;
+  }
+  if (shareState.firewallAllowed !== null) {
+    const fwBadge = $('#share-fw-badge');
+    const fwTip = $('#share-fw-tip');
+    const pubBlocked = shareState.firewallBlockedProfiles.includes('Public');
+    const privBlocked = shareState.firewallBlockedProfiles.includes('Private');
+    const isHotspot = st.selected_ip === '192.168.137.1';
+    if (shareState.firewallAllowed) {
+      if (isHotspot && pubBlocked) {
+        fwBadge.className = 'badge badge-warn';
+        fwBadge.textContent = '⚠️ 公用网络强拦截';
+        if (fwTip) {
+          fwTip.className = 'alert alert-warn';
+          fwTip.textContent = '⚠️ 移动热点走 Windows「公用网络」，但你的公用网络开启了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，会让放行规则失效。可到「Windows 安全中心 → 防火墙和网络保护 → 公用网络」取消勾选该项，或让手机和电脑同连一个手机热点/Wi-Fi（切到普通 WLAN IP）。';
+        }
+      } else if (!isHotspot && privBlocked) {
+        fwBadge.className = 'badge badge-warn';
+        fwBadge.textContent = '⚠️ 专用网络强拦截';
+        if (fwTip) {
+          fwTip.className = 'alert alert-warn';
+          fwTip.textContent = '⚠️ 你的 Windows「专用网络」开启了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，请到「Windows 安全中心 → 防火墙和网络保护 → 专用网络」取消勾选。';
+        }
+      } else {
+        fwBadge.className = 'badge badge-ok';
+        fwBadge.textContent = '🛡️ 防火墙已放行';
+        if (fwTip) {
+          if (st.selected_ip && st.selected_ip.startsWith('10.')) {
+            fwTip.className = 'alert alert-warn';
+            fwTip.textContent = '✅ 已放行防火墙（当前 10.x 在同热点或无隔离路由器下可直接使用；若是校园/公司隔离 Wi-Fi 扫不开，推荐让双方同连一个手机热点' + (pubBlocked ? '；注：公用网络勾选了全拦截，若用电脑移动热点需先在 Windows 安全中心取消勾选' : '') + '）。';
+          } else {
+            fwTip.className = 'alert alert-ok';
+            fwTip.textContent = '✅ 已放行 Windows 防火墙，手机与电脑在同一局域网/热点下可直接扫码连接。';
+          }
+        }
+      }
+    } else {
+      fwBadge.className = 'badge badge-warn';
+      fwBadge.textContent = '⚠️ 未放行防火墙';
+      if (fwTip) {
+        fwTip.className = 'alert alert-warn';
+        fwTip.textContent = '💡 若手机扫码转圈打不开，点上方「🛡️ 一键放行防火墙」授权一次即可，无需关闭系统总防火墙。';
+      }
+    }
+  }
+
+  if (st.ips && $('#share-ip-select')) {
+    const sel = $('#share-ip-select');
+    const realIps = st.ips.filter((x) => !x.virtual);
+    const shownIps = realIps.length ? realIps : st.ips;
+    const curSig = shownIps.map((x) => x.ip).join(',');
+    if (sel.dataset.sig !== curSig) {
+      sel.dataset.sig = curSig;
+      sel.innerHTML = shownIps.length
+        ? shownIps.map((x) => `<option value="${escHtml(x.ip)}">${escHtml(x.label)}</option>`).join('')
+        : '<option value="">未检测到局域网网卡（请连接 Wi-Fi 或手机热点）</option>';
+    }
+    if (st.selected_ip && shownIps.some((x) => x.ip === st.selected_ip)) {
+      sel.value = st.selected_ip;
+    }
+  }
+
+  if (st.active && st.url) {
+    $('#share-url').value = st.url;
+    if (st.url !== shareState.lastUrl) {
+      shareState.lastUrl = st.url;
+      try {
+        window.drawQRCode($('#share-qr'), st.url, 208);
+      } catch (_) {}
+    }
+  }
+
+  renderShareSharedFiles(st.shared_files);
+  renderShareRxFiles(st.received_files);
+  renderShareMessages(st.messages);
+}
+
+async function refreshShareStatus(checkFw = false, autoIp = false) {
+  try {
+    const st = await api(`/api/share/status?fw=${checkFw ? '1' : '0'}&auto_ip=${autoIp ? '1' : '0'}`);
+    applyShareStatus(st);
+  } catch (_) {}
+}
+
+bindAsyncBtn('#btn-share-toggle', async () => {
+  try {
+    setShareError('');
+    if (shareState.active) {
+      const st = await api('/api/share/stop', {});
+      applyShareStatus(st);
+      toast('已关闭局域网手机快传通道');
+    } else {
+      const ip = $('#share-ip-select')?.value || '';
+      const st = await api('/api/share/start', { ip });
+      applyShareStatus(st);
+      toast(st.url ? '手机快传已开启，请用手机扫一扫' : '已开启，请先连接 Wi-Fi 或手机热点');
+    }
+  } catch (err) {
+    setShareError(`开启/关闭失败：${err.message}`);
+    toast(err.message);
+  }
+});
+
+bindAsyncBtn('#btn-share-fw', async () => {
+  try {
+    setShareError('');
+    toast('请在弹出的系统授权框中点击「是」…');
+    const res = await api('/api/share/firewall', {});
+    await refreshShareStatus(true);
+    if (res.cancelled) {
+      setShareError('已取消系统管理员授权，暂未写入防火墙放行规则。若手机打不开，请再点一次「🛡️ 一键放行防火墙」并点「是」。');
+      toast('已取消授权');
+    } else if (res.allowed) toast('防火墙已为 DeskKit 放行，手机可直接扫码连入');
+    else {
+      setShareError('未检测到完整放行规则（可能是安全软件拦截或授权未生效），请重试授权。');
+      toast('未检测到放行规则，如连接受阻请重试授权');
+    }
+  } catch (err) {
+    setShareError(`防火墙设置失败：${err.message}`);
+    toast(err.message);
+  }
+});
+
+$('#share-ip-select').onchange = async () => {
+  try {
+    const st = await api('/api/share/select-ip', { ip: $('#share-ip-select').value });
+    applyShareStatus(st);
+  } catch (err) { toast(err.message); }
+};
+$('#btn-share-refresh-ip').onclick = async () => {
+  await refreshShareStatus(true, true);
+  const ip = $('#share-ip-select')?.value;
+  toast(ip ? `已刷新网卡，当前地址：${ip}` : '未检测到可用局域网网卡');
+};
+$('#btn-share-copy-url').onclick = () => {
+  const u = $('#share-url').value;
+  if (u) copyText(u, '已复制手机快传链接');
+};
+
+$('#btn-share-pick').onclick = async (e) => {
+  e.stopPropagation();
+  try {
+    const res = await api('/api/pick-files', {
+      title: '选择要发给手机的文件（支持多选，零拷贝大文件）',
+      filetypes: [['所有文件', '*.*']],
+      multiple: true,
+    });
+    if (res.files && res.files.length) {
+      const st = await api('/api/share/add-files', { paths: res.files });
+      applyShareStatus(st);
+      toast(`已分享 ${res.files.length} 个文件到手机列表`);
+    }
+  } catch (err) { toast(err.message); }
+};
+
+setupDropzone($('#share-send-drop'), async (files) => {
+  try {
+    toast(files.length > 1 ? `正在加入 ${files.length} 个文件…` : `正在加入「${files[0].name}」…`);
+    const paths = [];
+    for (const f of files) {
+      const up = await uploadFile(f);
+      shareState.uploadedTempPaths.add(up.path);
+      paths.push(up.path);
+    }
+    const st = await api('/api/share/add-files', { paths });
+    applyShareStatus(st);
+  } catch (err) { toast(err.message); }
+});
+
+$('#btn-share-clear-files').onclick = async () => {
+  try {
+    const st = await api('/api/share/clear-files', {});
+    const temps = Array.from(shareState.uploadedTempPaths);
+    shareState.uploadedTempPaths.clear();
+    releaseTempUploads(temps);
+    applyShareStatus(st);
+  } catch (err) { toast(err.message); }
+};
+
+$('#btn-share-open-dir').onclick = () => openPath(shareState.shareDir || state.outputDir);
+
+async function sendShareText() {
+  const ta = $('#share-msg-in');
+  const txt = ta.value.trim();
+  if (!txt) return toast('请先输入要发给手机的文字');
+  try {
+    const st = await api('/api/share/send-text', { text: txt });
+    ta.value = '';
+    applyShareStatus(st);
+    toast('已发到手机快传列表');
+  } catch (err) { toast(err.message); }
+}
+$('#btn-share-send-msg').onclick = sendShareText;
+$('#share-msg-in').addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.key === 'Enter') {
+    e.preventDefault();
+    sendShareText();
+  }
+});
+$('#btn-share-clear-msg').onclick = async () => {
+  try {
+    const st = await api('/api/share/clear-messages', {});
+    applyShareStatus(st);
+  } catch (err) { toast(err.message); }
+};

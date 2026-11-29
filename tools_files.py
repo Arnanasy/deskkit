@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import winreg
@@ -193,20 +194,218 @@ def _select_file_via_shell(file_path):
     return False
 
 
+def _win_explorer_api():
+    """返回配置好精确 64 位签名的私有 user32 / kernel32 实例，用于拉起资源管理器到前台。"""
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL('user32', use_last_error=True)
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    enum_cb = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    u32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    u32.AllowSetForegroundWindow.restype = wintypes.BOOL
+    u32.EnumWindows.argtypes = [enum_cb, wintypes.LPARAM]
+    u32.EnumWindows.restype = wintypes.BOOL
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetClassNameW.restype = ctypes.c_int
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    u32.AttachThreadInput.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wintypes.BOOL
+    u32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.ShowWindowAsync.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    u32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    u32.SwitchToThisWindow.restype = None
+    u32.BringWindowToTop.argtypes = [wintypes.HWND]
+    u32.BringWindowToTop.restype = wintypes.BOOL
+    u32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    ]
+    u32.PeekMessageW.restype = wintypes.BOOL
+    u32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    u32.SetWindowPos.restype = wintypes.BOOL
+    k32.GetCurrentThreadId.argtypes = []
+    k32.GetCurrentThreadId.restype = wintypes.DWORD
+    return u32, k32, enum_cb
+
+
+def _list_explorer_windows():
+    """按 Z-order 从上到下枚举当前可见的 Windows 资源管理器主窗口 [(hwnd, title), ...]。"""
+    try:
+        u32, _k32, enum_cb = _win_explorer_api()
+    except OSError:
+        return []
+    wins = []
+
+    def _cb(hwnd, _lp):
+        if not u32.IsWindowVisible(hwnd):
+            return True
+        cls_buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(hwnd, cls_buf, 64)
+        if cls_buf.value not in ('CabinetWClass', 'ExploreWClass'):
+            return True
+        t_len = u32.GetWindowTextLengthW(hwnd)
+        title = ''
+        if t_len > 0:
+            t_buf = ctypes.create_unicode_buffer(t_len + 1)
+            u32.GetWindowTextW(hwnd, t_buf, t_len + 1)
+            title = t_buf.value
+        wins.append((int(hwnd), title))
+        return True
+
+    proc = enum_cb(_cb)
+    u32.EnumWindows(proc, 0)
+    return wins
+
+
+def _activate_window_to_front(hwnd):
+    """解除后台进程前台焦点限制，将指定资源管理器窗口恢复并置顶到浏览器等前台窗口之上（不锁定置顶）。"""
+    if not hwnd:
+        return False
+    try:
+        u32, k32, _enum_cb = _win_explorer_api()
+    except OSError:
+        return False
+
+    from ctypes import wintypes
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    HWND_TOPMOST = wintypes.HWND(-1)
+    HWND_NOTOPMOST = wintypes.HWND(-2)
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+    SWP_ASYNCWINDOWPOS = 0x4000
+
+    # 先确保当前后台线程拥有 Win32 消息队列，否则 AttachThreadInput 必然失败
+    msg = wintypes.MSG()
+    u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+
+    u32.AllowSetForegroundWindow(0xFFFFFFFF)
+    fg = u32.GetForegroundWindow()
+    cur_tid = k32.GetCurrentThreadId()
+    fg_tid = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+    target_tid = u32.GetWindowThreadProcessId(hwnd, None)
+
+    attached_tids = []
+    for tid in (fg_tid, target_tid):
+        if tid and tid != cur_tid and tid not in attached_tids:
+            if u32.AttachThreadInput(cur_tid, tid, True):
+                attached_tids.append(tid)
+    try:
+        if u32.IsIconic(hwnd):
+            u32.ShowWindowAsync(hwnd, SW_RESTORE)
+            time.sleep(0.06)
+        else:
+            u32.ShowWindowAsync(hwnd, SW_SHOW)
+
+        # 用 SWP_NOACTIVATE 先物理越过浏览器抬到最前，避免跨进程激活被 Windows 静默拦截成闪烁
+        lift_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
+        u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, lift_flags)
+        u32.BringWindowToTop(hwnd)
+        u32.SetForegroundWindow(hwnd)
+        if u32.GetForegroundWindow() != hwnd:
+            u32.SwitchToThisWindow(hwnd, True)
+
+        time.sleep(0.15)
+        u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
+        return True
+    finally:
+        for tid in reversed(attached_tids):
+            u32.AttachThreadInput(cur_tid, tid, False)
+
+
+def _pick_explorer_target(before_wins, after_wins, folder_name):
+    """从打开前后的资源管理器窗口快照中选出应置前的目标句柄（优先新开窗口或标题变化窗口，其次同名窗口）。"""
+    before_map = {h: t for h, t in before_wins}
+    new_wins = [(h, t) for h, t in after_wins if h not in before_map]
+    name_low = (folder_name or '').strip().lower()
+    if new_wins:
+        if name_low:
+            for h, t in new_wins:
+                if name_low in t.lower():
+                    return h
+        return new_wins[0][0]
+    if name_low:
+        # Win11 多标签页复用现有窗口时，优先抓标题刚切到目标文件夹的窗口
+        for h, t in after_wins:
+            if name_low in t.lower() and before_map.get(h) != t:
+                return h
+        for h, t in after_wins:
+            if name_low in t.lower():
+                return h
+    return None
+
+
+def _focus_explorer_after_open(before_wins, folder_name):
+    """轮询等待新开或复用的资源管理器窗口出现，并将其拉到最前避免仅在任务栏闪烁。"""
+    deadline = time.monotonic() + 1.8
+    reuse_ready_at = time.monotonic() + 0.30
+    before_map = {h: t for h, t in before_wins}
+    name_low = (folder_name or '').strip().lower()
+    while time.monotonic() < deadline:
+        after_wins = _list_explorer_windows()
+        has_new = any(h not in before_map for h, _ in after_wins)
+        title_changed = bool(name_low) and any(
+            (h in before_map and before_map[h] != t and name_low in t.lower())
+            for h, t in after_wins
+        )
+        if has_new or title_changed or time.monotonic() >= reuse_ready_at:
+            target_hwnd = _pick_explorer_target(before_wins, after_wins, folder_name)
+            if target_hwnd:
+                if has_new:
+                    time.sleep(0.08)
+                _activate_window_to_front(target_hwnd)
+                return
+        time.sleep(0.05)
+
+
 def open_in_explorer(path_str):
-    """在资源管理器中打开输出目录或选中输出目录内的指定文件。"""
+    """在资源管理器中打开输出目录或选中输出目录内的指定文件，并主动置前窗口防止只在任务栏闪烁。"""
     ensure_dirs()
     target = Path(path_str).resolve() if path_str else OUTPUT_DIR.resolve()
     if not is_within(target, OUTPUT_DIR):
         raise ValueError('仅允许打开工具箱输出目录内的路径')
     if not target.exists():
         target = OUTPUT_DIR.resolve()
+
+    before_wins = _list_explorer_windows()
+    folder_name = target.parent.name if target.is_file() else target.name
+    try:
+        u32, _k32, _cb = _win_explorer_api()
+        u32.AllowSetForegroundWindow(0xFFFFFFFF)
+    except OSError:
+        pass
+
     if target.is_file():
         if not _select_file_via_shell(target):
             no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             subprocess.Popen(f'explorer.exe /select,"{target}"', creationflags=no_win)
     else:
         os.startfile(str(target))
+
+    threading.Thread(
+        target=_focus_explorer_after_open,
+        args=(before_wins, folder_name),
+        name='focus-explorer',
+        daemon=True,
+    ).start()
 
 
 def run_tk_dialog_from_args(kind, payload_json, out_file_str):

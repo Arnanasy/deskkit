@@ -908,6 +908,311 @@ class TestServerAndTray(unittest.TestCase):
             httpd2.shutdown()
             httpd2.server_close()
 
+    def test_video_thumb_seek_and_frontend_smart_trim_elements(self):
+        """验证视频定点抽帧接口（正常秒数/负值钳制/非法参数回退/未授权拦截）与前端新增结构完整性。"""
+        import subprocess
+        import threading
+        from urllib.error import HTTPError
+        from urllib.parse import quote
+        from urllib.request import ProxyHandler, Request, build_opener
+        import server
+        urlopen = build_opener(ProxyHandler({})).open
+
+        # 1. 前端关键元素与无内联事件检查（符合 CSP）
+        html = (Path(__file__).resolve().parent.parent / 'web' / 'index.html').read_text(encoding='utf-8')
+        js = (Path(__file__).resolve().parent.parent / 'web' / 'app.js').read_text(encoding='utf-8')
+        for eid in ('smart-drop', 'btn-smart-pick', 'btn-smart-paste', 'smart-hint',
+                    'vtrim-video', 'vtrim-fallback', 'vtrim-range-start', 'vtrim-range-end',
+                    'btn-vtrim-set-start', 'btn-vtrim-play-seg', 'btn-vtrim-set-end'):
+            self.assertIn(f'id="{eid}"', html)
+        self.assertNotIn('onclick=', html)
+        self.assertIn('data-tact="strip-md"', html)
+        self.assertIn('smartRouteEntries', js)
+        self.assertIn('smartRouteText', js)
+        self.assertIn('syncTrimStudio', js)
+        self.assertIn('stripMarkdownText', js)
+
+        # 2. /api/video/thumb?at=... 真实 FFmpeg 定点抽帧与参数边界
+        ffmpeg, _ = tools_video.ffmpeg_bins()
+        if not ffmpeg:
+            self.skipTest('未安装 ffmpeg，跳过定点抽帧实测')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            v_dir = Path(tmp) / '视频测试中文目录'
+            v_dir.mkdir()
+            clip = v_dir / '样片.mp4'
+            subprocess.run(
+                [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+                 '-f', 'lavfi', '-i', 'color=c=blue:s=320x240:d=3',
+                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(clip)],
+                check=True,
+            )
+
+            httpd, port = server.create_server(18760)
+            tok = httpd.api_token
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 未授权路径必须返回 404
+                with self.assertRaises(HTTPError) as ctx_unauth:
+                    urlopen(
+                        f'http://127.0.0.1:{port}/api/video/thumb?path={quote(str(clip))}&at=1.5&token={tok}',
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_unauth.exception.code, 404)
+
+                # 授权后：正常秒数、负数秒数、非法字符串、超长秒数（回退首帧）均应稳定返回 JPEG
+                httpd.allowed_paths.add(str(clip.resolve()).lower())
+                for at_q in ('1.5', '-5', 'bad_num', '999'):
+                    req = Request(
+                        f'http://127.0.0.1:{port}/api/video/thumb?path={quote(str(clip))}&at={quote(at_q)}&token={tok}'
+                    )
+                    with urlopen(req, timeout=8) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.getheader('Content-Type'), 'image/jpeg')
+                        jpg = resp.read()
+                        self.assertTrue(jpg.startswith(b'\xff\xd8'))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
+        # 3. 验证打开导出文件夹时的窗口选择与 64 位 Win32 前台激活签名（防止仅在任务栏闪烁不置前）
+        self.assertEqual(
+            tools_files._pick_explorer_target([(10, '文档')], [(10, '文档'), (20, '工具箱输出')], '工具箱输出'),
+            20,
+        )
+        self.assertEqual(
+            tools_files._pick_explorer_target([(10, '工具箱输出'), (30, '下载')], [(10, '工具箱输出'), (30, '下载')], '工具箱输出'),
+            10,
+        )
+        self.assertIsNone(tools_files._pick_explorer_target([(10, '下载')], [(10, '下载')], '工具箱输出'))
+        # 实测 64 位 HWND_TOPMOST(-1)/HWND_NOTOPMOST(-2) 与 AttachThreadInput 类型绑定无溢出异常
+        u32_real, k32_real, _cb = tools_files._win_explorer_api()
+        self.assertIsInstance(tools_files._list_explorer_windows(), list)
+        with mock.patch.object(u32_real, 'PeekMessageW', return_value=0), \
+             mock.patch.object(u32_real, 'GetForegroundWindow', side_effect=[999, 999]), \
+             mock.patch.object(u32_real, 'GetWindowThreadProcessId', side_effect=[1234, 2345]), \
+             mock.patch.object(k32_real, 'GetCurrentThreadId', return_value=5678), \
+             mock.patch.object(u32_real, 'AttachThreadInput', return_value=1), \
+             mock.patch.object(u32_real, 'IsIconic', return_value=1), \
+             mock.patch.object(u32_real, 'ShowWindowAsync', return_value=1) as sw_mock, \
+             mock.patch.object(u32_real, 'SetWindowPos', return_value=1) as swp_mock, \
+             mock.patch.object(u32_real, 'BringWindowToTop', return_value=1), \
+             mock.patch.object(u32_real, 'SetForegroundWindow', return_value=1), \
+             mock.patch.object(u32_real, 'SwitchToThisWindow') as swt_mock, \
+             mock.patch.object(tools_files.time, 'sleep'), \
+             mock.patch.object(tools_files, '_win_explorer_api', return_value=(u32_real, k32_real, _cb)):
+            self.assertTrue(tools_files._activate_window_to_front(4321))
+            sw_mock.assert_called_once_with(4321, 9)  # 最小化窗口必须先 SW_RESTORE
+            self.assertEqual(swp_mock.call_count, 2)
+            swt_mock.assert_called_once_with(4321, True)
+
+    def test_lan_share_ip_filtering_token_auth_streaming_and_frontend(self):
+        """验证局域网手机快传：虚拟网卡过滤、强口令隔离、流式上传下载(含Range)、双向文字与前端 CSP 结构。"""
+        import http.client
+        import json
+        from urllib.error import HTTPError
+        from urllib.parse import quote
+        from urllib.request import ProxyHandler, Request, build_opener
+        import lan_share
+        urlopen = build_opener(ProxyHandler({})).open
+
+        # 1. 前端文件存在性与 CSP 无内联事件验证
+        root = Path(__file__).resolve().parent.parent
+        share_html = (root / 'web' / 'share.html').read_text(encoding='utf-8')
+        share_js = (root / 'web' / 'share.js').read_text(encoding='utf-8')
+        index_html = (root / 'web' / 'index.html').read_text(encoding='utf-8')
+        self.assertNotIn('onclick=', share_html)
+        self.assertNotIn('onclick=', index_html)
+        self.assertIn('id="panel-share"', index_html)
+        self.assertIn('id="btn-share-fw"', index_html)
+        self.assertIn('legacyCopy', share_js)
+
+        # 2. ipconfig 解析与虚拟/代理/TUN 网卡过滤（代理网卡即使劫持默认路由也不得排在真实 WLAN 前面）
+        sample_ipconfig = (
+            '未知适配器 PopCat:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 172.18.0.1\n'
+            '   默认网关. . . . . . . . . . . . . : 172.18.0.2\n'
+            '以太网适配器 VMware Network Adapter VMnet8:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 192.168.136.1\n'
+            '以太网适配器 以太网 2:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 192.168.56.1\n'
+            '无线局域网适配器 WLAN:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 10.110.172.9\n'
+            '   默认网关. . . . . . . . . . . . . : 10.110.172.1\n'
+            '未知适配器 Clash:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 198.18.0.1\n'
+            '以太网适配器 vEthernet (WSL):\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 172.25.16.1\n'
+        )
+        parsed = lan_share._parse_ipconfig_adapters(sample_ipconfig)
+        ips_only = [ip for _ad, ip, _gw in parsed]
+        self.assertIn('10.110.172.9', ips_only)
+        self.assertNotIn('198.18.0.1', ips_only)  # 198.18 代理网段必须过滤
+
+        fake_run = mock.Mock(returncode=0, stdout=sample_ipconfig)
+        with mock.patch.object(lan_share, '_default_route_ip', return_value='172.18.0.1'), \
+             mock.patch.object(lan_share.subprocess, 'run', return_value=fake_run), \
+             mock.patch.object(lan_share.socket, 'getaddrinfo', return_value=[]):
+            cands = lan_share.list_lan_ips()
+            self.assertEqual(cands[0]['ip'], '10.110.172.9')
+            self.assertTrue(cands[0]['primary'])
+            self.assertFalse(cands[0]['virtual'])
+            popcat_entry = [x for x in cands if x['ip'] == '172.18.0.1'][0]
+            self.assertTrue(popcat_entry['virtual'])
+            vbox_entry = [x for x in cands if x['ip'] == '192.168.56.1'][0]
+            self.assertTrue(vbox_entry['virtual'])
+
+        # 2b. Windows 移动热点 (192.168.137.1) 启用时应自动排在校园网 10.x 之前，且状态轮询应自动切过去
+        hotspot_ipconfig = (
+            '无线局域网适配器 本地连接* 10:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 192.168.137.1\n'
+            '无线局域网适配器 WLAN:\n'
+            '   IPv4 地址 . . . . . . . . . . . . : 10.110.172.9\n'
+            '   默认网关. . . . . . . . . . . . . : 10.110.172.1\n'
+        )
+        with mock.patch.object(lan_share, '_default_route_ip', return_value='10.110.172.9'), \
+             mock.patch.object(lan_share.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=hotspot_ipconfig)), \
+             mock.patch.object(lan_share.socket, 'getaddrinfo', return_value=[]):
+            hs_cands = lan_share.list_lan_ips()
+            self.assertEqual(hs_cands[0]['ip'], '192.168.137.1')
+            self.assertIn('Windows 移动热点', hs_cands[0]['label'])
+
+        # 2c. 先选校园网开启，再启用移动热点时自动切换到热点 IP；手动选择后保留直至 auto_ip=True
+        auto_mgr = lan_share.LanShareManager(timeout_seconds=300)
+        campus_list = [{'ip': '10.110.172.9', 'adapter': 'WLAN', 'virtual': False, 'primary': True, 'label': '10.x'}]
+        hotspot_list = [
+            {'ip': '192.168.137.1', 'adapter': '本地连接* 10', 'virtual': False, 'primary': True, 'label': '192.168.137.1'},
+            {'ip': '10.110.172.9', 'adapter': 'WLAN', 'virtual': False, 'primary': False, 'label': '10.x'},
+        ]
+        try:
+            with mock.patch.object(lan_share, 'list_lan_ips', return_value=campus_list):
+                st0 = auto_mgr.start(preferred_ip='10.110.172.9', port_start=18790)
+                self.assertEqual(st0['selected_ip'], '10.110.172.9')
+            with mock.patch.object(lan_share, 'list_lan_ips', return_value=hotspot_list):
+                st1 = auto_mgr.status(refresh_ips=True)
+                self.assertEqual(st1['selected_ip'], '192.168.137.1')
+                st2 = auto_mgr.select_ip('10.110.172.9')
+                self.assertEqual(st2['selected_ip'], '10.110.172.9')
+                st3 = auto_mgr.status(refresh_ips=True)
+                self.assertEqual(st3['selected_ip'], '10.110.172.9')
+                st4 = auto_mgr.status(refresh_ips=True, auto_ip=True)
+                self.assertEqual(st4['selected_ip'], '192.168.137.1')
+        finally:
+            auto_mgr.stop()
+
+        # 2d. firewall_rule_exists 需同时校验程序规则与端口规则
+        exe_str = str(Path(sys.executable).resolve())
+        with mock.patch.object(
+            lan_share.subprocess, 'run',
+            side_effect=[
+                mock.Mock(returncode=0, stdout=f'规则名称: DeskKit-LAN-Share\n程序: {exe_str}'),
+                mock.Mock(returncode=1, stdout='No rules match'),
+            ],
+        ):
+            self.assertFalse(lan_share.firewall_rule_exists())
+        with mock.patch.object(
+            lan_share.subprocess, 'run',
+            side_effect=[
+                mock.Mock(returncode=0, stdout=f'规则名称: DeskKit-LAN-Share\n程序: {exe_str}'),
+                mock.Mock(returncode=0, stdout='规则名称: DeskKit-LAN-Share-Port'),
+            ],
+        ):
+            self.assertTrue(lan_share.firewall_rule_exists())
+
+        sample_fw_profiles = (
+            'Private Profile Settings:\n'
+            'State                                 ON\n'
+            'Firewall Policy                       BlockInbound,AllowOutbound\n\n'
+            'Public Profile Settings:\n'
+            'State                                 ON\n'
+            'Firewall Policy                       BlockInboundAlways,AllowOutbound\n'
+        )
+        self.assertEqual(lan_share.blocked_all_profiles(sample_fw_profiles), ['Public'])
+        cn_fw_bytes = (
+            '专用配置文件 设置:\n状态 启用\n防火墙策略 BlockInbound,AllowOutbound\n'
+            '公用配置文件 设置:\n状态 启用\n防火墙策略 BlockInboundAlways,AllowOutbound\n'
+        ).encode('utf-8')
+        with mock.patch.object(lan_share.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=cn_fw_bytes)):
+            self.assertEqual(lan_share.blocked_all_profiles(), ['Public'])
+
+        # 3. 端到端启动、口令鉴权、流式上传（中文路径）、Range 下载与关闭释放
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / '快传目录'
+            base.mkdir()
+            share_file = base / '电脑原图.png'
+            share_bytes = b'\x89PNG\r\n\x1a\n0123456789ABCDEF'
+            share_file.write_bytes(share_bytes)
+
+            mgr = lan_share.LanShareManager(timeout_seconds=300)
+            with mock.patch.object(lan_share, 'SHARE_OUT_DIR', base), \
+                 mock.patch.object(lan_share, 'list_lan_ips', return_value=[{'ip': '127.0.0.1', 'adapter': 'Test', 'virtual': False, 'primary': True, 'label': '127.0.0.1'}]):
+                st = mgr.start(port_start=18780)
+                port = st['port']
+                tok = st['token']
+                try:
+                    # 缺少或错误口令必须全部 403
+                    for bad_url in (f'http://127.0.0.1:{port}/', f'http://127.0.0.1:{port}/api/state?k=wrong'):
+                        with self.assertRaises(HTTPError) as ctx_403:
+                            urlopen(bad_url, timeout=3)
+                        self.assertEqual(ctx_403.exception.code, 403)
+
+                    # 携带正确口令访问手机网页，应返回 HTML 并注入 token + CSP
+                    with urlopen(f'http://127.0.0.1:{port}/?k={tok}', timeout=3) as pg:
+                        self.assertEqual(pg.status, 200)
+                        self.assertIn('Content-Security-Policy', pg.headers)
+                        body_html = pg.read().decode('utf-8')
+                        self.assertIn(tok, body_html)
+
+                    # 电脑分享文件 & 手机 Range 下载（支持中文文件名）
+                    st2 = mgr.add_shared_files([str(share_file)])
+                    fid = st2['shared_files'][0]['id']
+                    dl_req = Request(
+                        f'http://127.0.0.1:{port}/dl/{fid}?k={tok}',
+                        headers={'Range': 'bytes=0-7'},
+                    )
+                    with urlopen(dl_req, timeout=3) as dl_resp:
+                        self.assertEqual(dl_resp.status, 206)
+                        self.assertEqual(dl_resp.read(), share_bytes[:8])
+
+                    # 手机流式上传文件给电脑（含中文文件名）
+                    up_payload = '来自手机的高清文案与二进制数据 12345'.encode('utf-8')
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                    try:
+                        conn.request(
+                            'POST', f"/api/upload?k={tok}&name={quote('手机拍的_测试.txt')}",
+                            body=up_payload,
+                            headers={'Content-Length': str(len(up_payload))},
+                        )
+                        up_res = json.loads(conn.getresponse().read().decode('utf-8'))
+                        self.assertTrue(up_res['ok'])
+                        saved_p = Path(up_res['file']['path'])
+                        self.assertTrue(saved_p.exists())
+                        self.assertEqual(saved_p.read_bytes(), up_payload)
+
+                        # 双向文字消息（手机发、电脑发、空串拒收）
+                        conn.request(
+                            'POST', f'/api/text?k={tok}',
+                            body=json.dumps({'text': 'https://example.com/hello'}).encode('utf-8'),
+                            headers={'Content-Type': 'application/json'},
+                        )
+                        t_res = json.loads(conn.getresponse().read().decode('utf-8'))
+                        self.assertEqual(t_res['message']['sender'], 'phone')
+                    finally:
+                        conn.close()
+
+                    mgr.add_message('pc', '电脑发去的文字')
+                    snap = mgr.phone_snapshot()
+                    self.assertEqual(len(snap['messages']), 2)
+                    self.assertEqual(len(snap['received_files']), 1)
+                    # 手机快照绝不能泄露电脑本机路径
+                    self.assertNotIn('path', snap['shared_files'][0])
+                    self.assertNotIn('path', snap['received_files'][0])
+                finally:
+                    mgr.stop()
+                    self.assertFalse(mgr.status(refresh_ips=False)['active'])
+
 
 if __name__ == '__main__':
     unittest.main()
