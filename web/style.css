@@ -51,7 +51,7 @@ body {
 
 .layout {
   display: grid;
-  grid-template-columns: 224px 1fr;
+  grid-template-columns: 224px minmax(0, 1fr);
   min-height: 100vh;
 }
 
@@ -137,19 +137,23 @@ body {
   padding: 24px 32px 48px;
   max-width: 1100px;
   width: 100%;
+  min-width: 0;
+  overflow-x: clip;
   margin: 0 auto;
 }
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 20px;
 }
+.topbar-title { min-width: 0; flex: 1 1 220px; }
 .topbar-title h2 { margin: 0; font-size: 21px; }
 .topbar-title p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
-.topbar-actions { display: flex; gap: 8px; align-items: center; }
+.topbar-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
 /* 卡片与表单 */
 .card {
@@ -159,6 +163,7 @@ body {
   padding: 20px;
   box-shadow: var(--shadow);
   margin-bottom: 16px;
+  min-width: 0;
 }
 .card h3 {
   margin: 0 0 12px;
@@ -352,9 +357,10 @@ textarea { resize: vertical; min-height: 140px; font-family: Consolas, "Cascadia
 }
 .file-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 8px 12px;
   background: var(--surface-2);
   border: 1px solid transparent;
@@ -367,7 +373,7 @@ textarea { resize: vertical; min-height: 140px; font-family: Consolas, "Cascadia
 .file-item.drag-over { border-color: var(--accent); background: var(--accent-soft); }
 .file-item .drag-handle { color: var(--muted); font-size: 14px; user-select: none; cursor: grab; }
 .file-item .meta { color: var(--muted); font-size: 12px; }
-.file-item .item-actions { display: flex; gap: 4px; flex-shrink: 0; align-items: center; }
+.file-item .item-actions { display: flex; flex-wrap: wrap; gap: 4px; flex-shrink: 0; align-items: center; margin-left: auto; max-width: 100%; }
 .code-pre {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -464,6 +470,7 @@ th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
 }
 .video-head {
   display: flex;
+  flex-wrap: wrap;
   gap: 14px;
   align-items: flex-start;
   margin-top: 10px;
@@ -478,11 +485,52 @@ th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
   flex-shrink: 0;
 }
 
-@media (max-width: 820px) {
-  .layout { grid-template-columns: 1fr; }
-  .sidebar { position: static; height: auto; flex-direction: row; flex-wrap: wrap; }
+@media (max-width: 1060px) {
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
-  .main { padding: 16px; }
+  .main { padding: 20px; }
+}
+
+@media (max-width: 860px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .sidebar {
+    position: static;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 12px 14px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+  .brand {
+    width: 100%;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    padding: 0 0 8px;
+    margin-bottom: 2px;
+  }
+  .nav-btn {
+    width: auto;
+    flex: 0 1 auto;
+    padding: 7px 11px;
+    font-size: 13px;
+    gap: 6px;
+  }
+  .sidebar-footer {
+    width: 100%;
+    margin-top: 4px;
+    padding-top: 8px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sidebar-footer .env-badge { flex: 1 1 200px; }
+  .main { padding: 14px 14px 36px; }
 }
 
 /* ==================== 全局智能拖拽/粘贴识别入口 ==================== */
@@ -510,8 +558,8 @@ th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-width: 240px;
-  flex: 1;
+  min-width: 0;
+  flex: 1 1 220px;
 }
 .smart-hub-text strong { font-size: 13.5px; }
 .smart-hub-text small { font-size: 12px; color: var(--muted); }
@@ -672,7 +720,7 @@ th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
 /* ==================== 手机快传 ==================== */
 .share-live {
   display: grid;
-  grid-template-columns: 236px 1fr;
+  grid-template-columns: 236px minmax(0, 1fr);
   gap: 18px;
   align-items: center;
   padding-top: 12px;
@@ -692,6 +740,8 @@ th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
   padding: 10px;
   border-radius: 10px;
   box-shadow: var(--shadow);
+  max-width: 100%;
+  height: auto;
 }
 .share-conn-info { min-width: 0; }
 .empty-tip {
@@ -702,6 +752,6 @@ th { background: var(--surface-2); position: sticky; top: 0; font-weight: 600; }
   background: var(--surface-2);
   border-radius: 8px;
 }
-@media (max-width: 720px) {
+@media (max-width: 1060px) {
   .share-live { grid-template-columns: 1fr; }
 }

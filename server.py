@@ -17,7 +17,7 @@ import uuid
 
 from tools_files import (
     OUTPUT_DIR, UPLOAD_DIR, UPLOAD_PREFIX, calc_file_hash, cleanup_old_uploads,
-    ensure_dirs, execute_batch_rename, fix_text_encoding, fix_zip_encoding,
+    ensure_dirs, execute_batch_rename, extract_archive, fix_text_encoding, fix_zip_encoding,
     is_within, maybe_cleanup_uploads, open_in_explorer, pick_files, pick_folder,
     preview_batch_rename, safe_filename, touch_upload_if_temp,
 )
@@ -730,7 +730,14 @@ class ToolboxHandler(BaseHTTPRequestHandler):
                 ))
                 return
 
-            # ---- 编码修复 / ZIP 修复 / 文件哈希 ----
+            # ---- 压缩包解压 / 编码修复 / ZIP 修复 / 文件哈希 ----
+            if path == '/api/file/extract':
+                self._send_json(extract_archive(
+                    path_str=self._require_file(data.get('path', '')),
+                    source_encoding=data.get('source_encoding', 'auto'),
+                ))
+                return
+
             if path == '/api/file/zip-fix':
                 self._send_json(fix_zip_encoding(
                     path_str=self._require_file(data.get('path', '')),

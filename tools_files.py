@@ -1,4 +1,5 @@
-"""本机文件与目录管理：输出目录、临时上传、系统文件弹窗、打开目录、批量重命名、ZIP/文本乱码修复、文件哈希校验。"""
+"""本机文件与目录管理：输出目录、临时上传、系统文件弹窗、打开目录、批量重命名、压缩包解压、ZIP/文本乱码修复、文件哈希校验。"""
+import codecs
 import ctypes
 import hashlib
 import json
@@ -6,8 +7,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -692,6 +695,49 @@ def _detect_legacy_encoding(raw_bytes):
     return best_enc, best_txt
 
 
+def _resolve_zip_candidates(infos, source_encoding='auto'):
+    """确定 ZIP 非 UTF-8 条目文件名的候选解码顺序，防止中文/繁体/日文文件名乱码。"""
+    if source_encoding == 'auto':
+        sample_chunks = []
+        for inf in infos[:60]:
+            if not (inf.flag_bits & 0x800):
+                try:
+                    b = inf.filename.encode('cp437')
+                except UnicodeEncodeError:
+                    continue
+                try:
+                    b.decode('utf-8')
+                except UnicodeDecodeError:
+                    sample_chunks.append(b)
+        det_enc, _ = _detect_legacy_encoding(b'\n'.join(sample_chunks)) if sample_chunks else (None, None)
+        base_order = ['utf-8', 'gb18030', 'big5', 'shift_jis']
+        if det_enc and det_enc != 'utf-8':
+            return ['utf-8', det_enc] + [e for e in ('gb18030', 'big5', 'shift_jis') if e != det_enc]
+        return base_order
+    try:
+        codecs.lookup(source_encoding)
+    except LookupError:
+        raise ValueError(f'不支持的源编码: {source_encoding}')
+    return [source_encoding]
+
+
+def _decode_zip_entry_name(info, candidates):
+    """按候选编码顺序还原未带 UTF-8 标记的 ZIP 条目文件名。"""
+    orig_name = info.filename
+    if info.flag_bits & 0x800:
+        return orig_name
+    try:
+        raw_bytes = orig_name.encode('cp437')
+    except UnicodeEncodeError:
+        return orig_name
+    for enc in candidates:
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return orig_name
+
+
 def fix_zip_encoding(path_str, source_encoding='auto', out_dir=None):
     """修复 ZIP 压缩包内中文/日文文件名乱码，并重新打包为标准 UTF-8 ZIP。"""
     src = Path(path_str)
@@ -699,16 +745,6 @@ def fix_zip_encoding(path_str, source_encoding='auto', out_dir=None):
         raise FileNotFoundError('ZIP 文件不存在')
     if not zipfile.is_zipfile(src):
         raise ValueError('该文件不是有效的 ZIP 压缩包')
-
-    if source_encoding == 'auto':
-        candidates = None
-    else:
-        import codecs
-        try:
-            codecs.lookup(source_encoding)
-        except LookupError:
-            raise ValueError(f'不支持的源编码: {source_encoding}')
-        candidates = [source_encoding]
 
     out_dir = Path(out_dir or OUTPUT_DIR)
     out_path = unique_path(out_dir, f'{clean_stem(src)}_修复中文', '.zip')
@@ -724,48 +760,14 @@ def fix_zip_encoding(path_str, source_encoding='auto', out_dir=None):
     try:
         with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(out_path, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
             infos = zin.infolist()
-            if candidates is None:
-                # 汇总包内非 UTF-8 标志的文件名字节样本做整体编码评分，提升短文件名繁体/日文识别率
-                sample_chunks = []
-                for inf in infos[:60]:
-                    if not (inf.flag_bits & 0x800):
-                        try:
-                            b = inf.filename.encode('cp437')
-                        except UnicodeEncodeError:
-                            continue
-                        try:
-                            b.decode('utf-8')
-                        except UnicodeDecodeError:
-                            sample_chunks.append(b)
-                if sample_chunks:
-                    det_enc, _ = _detect_legacy_encoding(b'\n'.join(sample_chunks))
-                else:
-                    det_enc = None
-                base_order = ['utf-8', 'gb18030', 'big5', 'shift_jis']
-                if det_enc and det_enc != 'utf-8':
-                    candidates = ['utf-8', det_enc] + [e for e in ('gb18030', 'big5', 'shift_jis') if e != det_enc]
-                else:
-                    candidates = base_order
+            candidates = _resolve_zip_candidates(infos, source_encoding)
 
             for info in infos:
                 total_count += 1
                 if not info.is_dir() and info.file_size > max_entry_bytes:
                     raise ValueError(f'压缩包内单个文件过大（超过 256MB）：{info.filename}')
                 orig_name = info.filename
-                new_name = orig_name
-                if not (info.flag_bits & 0x800):
-                    try:
-                        raw_bytes = orig_name.encode('cp437')
-                    except UnicodeEncodeError:
-                        raw_bytes = None
-                    if raw_bytes is not None:
-                        for enc in candidates:
-                            try:
-                                decoded = raw_bytes.decode(enc)
-                                new_name = decoded
-                                break
-                            except UnicodeDecodeError:
-                                continue
+                new_name = _decode_zip_entry_name(info, candidates)
 
                 clean_name = _sanitize_zip_entry_name(new_name)
                 if not clean_name:
@@ -885,6 +887,266 @@ def fix_text_encoding(path_str, source_encoding='auto', target_encoding='utf-8',
         'target_encoding': target_encoding,
         'preview': '\n'.join(preview_lines)[:600],
         'output_size': out_path.stat().st_size,
+        'output_dir': str(out_dir),
+    }
+
+
+_MAX_EXTRACT_ENTRIES = 10000
+_MAX_EXTRACT_ENTRY_BYTES = 1024 * 1024 * 1024       # 单文件解压上限 1GB
+_MAX_EXTRACT_TOTAL_BYTES = 4 * 1024 * 1024 * 1024   # 累计解压上限 4GB（与快传上限对齐，防压缩炸弹）
+_TAR_MULTI_SUFFIXES = ('.tar.gz', '.tar.bz2', '.tar.xz', '.tar.zst')
+_TAR_SINGLE_SUFFIXES = ('.tar', '.tgz', '.tbz2', '.txz')
+_BSDTAR_ONLY_SUFFIXES = ('.7z', '.rar', '.tzst', '.tar.zst')
+
+
+def _decode_cli_bytes(raw_bytes):
+    if raw_bytes is None:
+        return ''
+    if isinstance(raw_bytes, str):
+        return raw_bytes
+    for enc in ('utf-8', 'mbcs'):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode('utf-8', errors='replace')
+
+
+def _archive_kind_and_stem(src):
+    low = src.name.lower()
+    raw_stem = clean_stem(src)
+    for suf in _TAR_MULTI_SUFFIXES:
+        if low.endswith(suf):
+            inner_stem = raw_stem[:-4] if raw_stem.lower().endswith('.tar') else raw_stem
+            kind = 'bsdtar' if suf == '.tar.zst' else 'tar'
+            return kind, (inner_stem or '压缩包')
+    ext = src.suffix.lower()
+    if ext == '.zip' or (not ext and zipfile.is_zipfile(src)):
+        return 'zip', (raw_stem or '压缩包')
+    if ext in _TAR_SINGLE_SUFFIXES:
+        return 'tar', (raw_stem or '压缩包')
+    if ext in _BSDTAR_ONLY_SUFFIXES:
+        return 'bsdtar', (raw_stem or '压缩包')
+    raise ValueError('暂不支持该压缩包格式，支持 ZIP / 7z / RAR / TAR / TAR.GZ / TAR.BZ2 / TAR.XZ')
+
+
+def _safe_extract_target(dest_dir, rel_name, is_dir=False):
+    clean_rel = _sanitize_zip_entry_name(rel_name).rstrip('/')
+    if not clean_rel:
+        return None, ''
+    dest_root = dest_dir.resolve()
+    target = (dest_root / clean_rel).resolve()
+    if not is_within(target, dest_root):
+        raise ValueError(f'压缩包包含非法越权路径：{rel_name}')
+    if not is_dir and target.exists():
+        target = unique_path(target.parent, target.stem, target.suffix)
+    return target, clean_rel
+
+
+def _copy_stream_limited(src_stream, target_path, total_unpacked, name_label):
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    entry_read = 0
+    try:
+        with open(target_path, 'wb') as dst:
+            while True:
+                chunk = src_stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                entry_read += len(chunk)
+                total_unpacked += len(chunk)
+                if entry_read > _MAX_EXTRACT_ENTRY_BYTES:
+                    raise ValueError(f'压缩包内单文件解压体积超过 1GB 上限：{name_label}')
+                if total_unpacked > _MAX_EXTRACT_TOTAL_BYTES:
+                    raise ValueError('压缩包累计解压体积超过 4GB 上限，已中止以防压缩炸弹占满磁盘')
+                dst.write(chunk)
+    except Exception:
+        target_path.unlink(missing_ok=True)
+        raise
+    return entry_read, total_unpacked
+
+
+def _extract_zip_to_dir(src, dest_dir, source_encoding='auto'):
+    if not zipfile.is_zipfile(src):
+        raise ValueError('该文件不是有效的 ZIP 压缩包（可能已损坏或扩展名有误）')
+    files_count = 0
+    dirs_count = 0
+    fixed_names = 0
+    total_unpacked = 0
+    preview = []
+    try:
+        with zipfile.ZipFile(src, 'r') as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_EXTRACT_ENTRIES:
+                raise ValueError(f'压缩包内条目超过 {_MAX_EXTRACT_ENTRIES} 个上限，已中止解压')
+            candidates = _resolve_zip_candidates(infos, source_encoding)
+            for info in infos:
+                mode_type = (info.external_attr >> 16) & 0o170000
+                if mode_type == stat.S_IFLNK:
+                    continue  # 跳过符号链接防止路径逃逸
+                decoded = _decode_zip_entry_name(info, candidates)
+                if decoded != info.filename:
+                    fixed_names += 1
+                is_dir = info.is_dir() or decoded.replace('\\', '/').endswith('/')
+                target, clean_rel = _safe_extract_target(dest_dir, decoded, is_dir=is_dir)
+                if target is None:
+                    continue
+                if is_dir:
+                    target.mkdir(parents=True, exist_ok=True)
+                    dirs_count += 1
+                    continue
+                if info.file_size > _MAX_EXTRACT_ENTRY_BYTES:
+                    raise ValueError(f'压缩包内单文件超过 1GB 上限：{clean_rel}')
+                with zf.open(info, 'r') as src_stream:
+                    _sz, total_unpacked = _copy_stream_limited(src_stream, target, total_unpacked, clean_rel)
+                files_count += 1
+                if len(preview) < 30:
+                    preview.append(clean_rel)
+    except RuntimeError as err:
+        if 'encrypted' in str(err).lower() or 'password' in str(err).lower():
+            raise ValueError('该 ZIP 压缩包已加密，暂不支持直接解压加密压缩包')
+        raise ValueError(f'解压 ZIP 失败：{err}')
+    except (zipfile.BadZipFile, zlib.error, EOFError) as err:
+        raise ValueError(f'ZIP 压缩包已损坏或格式无效：{err}')
+    return files_count, dirs_count, total_unpacked, fixed_names, preview
+
+
+def _extract_tar_to_dir(src, dest_dir):
+    files_count = 0
+    dirs_count = 0
+    total_unpacked = 0
+    preview = []
+    try:
+        with tarfile.open(src, 'r:*') as tf:
+            for idx, member in enumerate(tf):
+                if idx >= _MAX_EXTRACT_ENTRIES:
+                    raise ValueError(f'压缩包内条目超过 {_MAX_EXTRACT_ENTRIES} 个上限，已中止解压')
+                if member.issym() or member.islnk() or not (member.isdir() or member.isreg()):
+                    continue  # 跳过符号链接/硬链接及设备节点
+                target, clean_rel = _safe_extract_target(dest_dir, member.name, is_dir=member.isdir())
+                if target is None:
+                    continue
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    dirs_count += 1
+                    continue
+                if member.size > _MAX_EXTRACT_ENTRY_BYTES:
+                    raise ValueError(f'压缩包内单文件超过 1GB 上限：{clean_rel}')
+                src_stream = tf.extractfile(member)
+                if src_stream is None:
+                    continue
+                with src_stream:
+                    _sz, total_unpacked = _copy_stream_limited(src_stream, target, total_unpacked, clean_rel)
+                files_count += 1
+                if len(preview) < 30:
+                    preview.append(clean_rel)
+    except (tarfile.TarError, EOFError) as err:
+        raise ValueError(f'TAR 压缩包已损坏或格式不受支持：{err}')
+    return files_count, dirs_count, total_unpacked, 0, preview
+
+
+def _extract_bsdtar_to_dir(src, dest_dir):
+    tar_bin = shutil.which('tar')
+    if not tar_bin:
+        raise RuntimeError('当前系统未找到内置 tar 解压工具，无法解压 .7z / .rar 文件')
+    no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+    def _run_tar(args, timeout_sec):
+        return subprocess.run([tar_bin] + args, capture_output=True, timeout=timeout_sec, creationflags=no_win)
+
+    # 先枚举检验路径与链接安全性，再实际落盘
+    tf_run = _run_tar(['-tf', str(src)], 60)
+    if tf_run.returncode != 0:
+        err_txt = _decode_cli_bytes(tf_run.stderr).strip()
+        raise ValueError(
+            f'无法读取该压缩包（可能已加密、损坏或属于新版 RAR 格式暂不受系统内置解压器支持）'
+            + (f'：{err_txt[:120]}' if err_txt else '')
+        )
+    raw_names = [line.strip() for line in _decode_cli_bytes(tf_run.stdout).splitlines() if line.strip()]
+    if len(raw_names) > _MAX_EXTRACT_ENTRIES:
+        raise ValueError(f'压缩包内条目超过 {_MAX_EXTRACT_ENTRIES} 个上限，已中止解压')
+    for entry in raw_names:
+        norm = entry.replace('\\', '/')
+        if norm.startswith('/') or re.match(r'^[A-Za-z]:', norm) or '..' in [p for p in norm.split('/') if p]:
+            raise ValueError(f'压缩包包含不安全的越权路径：{entry}')
+
+    tvf_run = _run_tar(['-tvf', str(src)], 60)
+    if tvf_run.returncode == 0:
+        declared_total = 0
+        for line in _decode_cli_bytes(tvf_run.stdout).splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s[0] in ('l', 'h', 'c', 'b', 'p'):
+                raise ValueError('压缩包内包含符号链接或特殊设备条目，出于安全考虑已拦截解压')
+            cols = s.split()
+            if len(cols) >= 5 and cols[4].isdigit():
+                sz = int(cols[4])
+                if sz > _MAX_EXTRACT_ENTRY_BYTES:
+                    raise ValueError('压缩包内单文件超过 1GB 上限，已中止解压')
+                declared_total += sz
+                if declared_total > _MAX_EXTRACT_TOTAL_BYTES:
+                    raise ValueError('压缩包累计解压体积超过 4GB 上限，已中止以防压缩炸弹')
+
+    xf_run = _run_tar(['-xf', str(src), '-C', str(dest_dir)], 300)
+    if xf_run.returncode != 0:
+        err_txt = _decode_cli_bytes(xf_run.stderr).strip()
+        raise ValueError(
+            '解压失败（压缩包可能已加密、损坏或压缩算法暂不受支持）'
+            + (f'：{err_txt[:120]}' if err_txt else '')
+        )
+
+    files_count = 0
+    dirs_count = 0
+    total_bytes = 0
+    preview = []
+    dest_root = dest_dir.resolve()
+    for p in dest_root.rglob('*'):
+        if p.is_symlink():
+            p.unlink(missing_ok=True)
+            continue
+        if p.is_dir():
+            dirs_count += 1
+        elif p.is_file():
+            files_count += 1
+            total_bytes += p.stat().st_size
+            if total_bytes > _MAX_EXTRACT_TOTAL_BYTES:
+                raise ValueError('解压结果累计超过 4GB 上限，已中止')
+            if len(preview) < 30:
+                preview.append(str(p.relative_to(dest_root)).replace('\\', '/'))
+    return files_count, dirs_count, total_bytes, 0, preview
+
+
+def extract_archive(path_str, source_encoding='auto', out_dir=None):
+    """安全解压常见压缩包到独立目录（内置 Zip Slip 拦截、体积上限与 ZIP 中文文件名自动纠偏）。"""
+    src = Path(path_str)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError('压缩包文件不存在')
+
+    kind, stem = _archive_kind_and_stem(src)
+    out_dir = Path(out_dir or OUTPUT_DIR)
+    dest_dir = unique_path(out_dir, f'{stem}_解压', '')
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if kind == 'zip':
+            files_cnt, dirs_cnt, total_bytes, fixed_cnt, preview = _extract_zip_to_dir(src, dest_dir, source_encoding)
+        elif kind == 'tar':
+            files_cnt, dirs_cnt, total_bytes, fixed_cnt, preview = _extract_tar_to_dir(src, dest_dir)
+        else:
+            files_cnt, dirs_cnt, total_bytes, fixed_cnt, preview = _extract_bsdtar_to_dir(src, dest_dir)
+    except Exception:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
+
+    return {
+        'name': dest_dir.name,
+        'path': str(dest_dir),
+        'archive_name': src.name,
+        'files_count': files_cnt,
+        'dirs_count': dirs_cnt,
+        'total_bytes': total_bytes,
+        'fixed_names': fixed_cnt,
+        'preview': preview,
         'output_dir': str(out_dir),
     }
 

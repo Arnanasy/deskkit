@@ -188,7 +188,10 @@ function uploadOne(file, idx, total) {
     };
     xhr.onerror = () => reject(new Error('网络连接中断，请确认手机与电脑处于同一 Wi-Fi/热点且保持屏幕常亮'));
     xhr.ontimeout = () => reject(new Error('传输超时，请确认 Wi-Fi 信号稳定后重试'));
-    xhr.send(file);
+    Promise.resolve(file.slice(0, 1).arrayBuffer()).then(
+      () => xhr.send(file),
+      () => reject(new Error('无法读取所选内容（不能直接选择文件夹或未下载到本地的云盘文件，请先压缩成 ZIP 或多选具体文件）')),
+    );
   });
 }
 

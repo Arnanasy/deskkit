@@ -638,7 +638,7 @@
           <button class="subtab" data-sub="t-pass">强密码生成</button>
           <button class="subtab" data-sub="t-time">时间戳 / 正则</button>
           <button class="subtab" data-sub="t-rename">批量重命名 / 后缀</button>
-          <button class="subtab" data-sub="t-fix">乱码修复 (ZIP / 文本)</button>
+          <button class="subtab" data-sub="t-fix">压缩包解压 / 乱码修复</button>
           <button class="subtab" data-sub="t-hash">文件哈希校验</button>
         </div>
 
@@ -760,6 +760,32 @@
         </div>
 
         <div class="subpanel" id="t-fix">
+          <div class="card" style="margin:0 0 14px; box-shadow:none;">
+            <h3>📦 压缩包安全一键解压（ZIP / 7z / RAR / TAR）</h3>
+            <p style="font-size:12px;color:var(--muted);margin:-6px 0 10px;">解压到独立输出目录；自动识别 ZIP 内旧版中文（GBK / Big5）防止解压乱码，内置路径越权与炸弹体积防护</p>
+            <div class="dropzone" id="extract-drop" style="padding:16px 12px;">
+              <div class="dropzone-sub" style="margin-bottom:8px;">拖入 ZIP / 7z / RAR / TAR.GZ 等压缩包，或点击选择</div>
+              <div class="dropzone-actions">
+                <button class="btn btn-primary btn-sm" id="btn-extract-pick">📁 选择压缩包</button>
+                <button class="btn btn-sm btn-danger" id="btn-extract-clear" style="display:none;">🗑️ 移除</button>
+              </div>
+            </div>
+            <div id="extract-meta" class="meta" style="margin:8px 0;font-size:12px;"></div>
+            <div class="row" style="margin-bottom:10px;">
+              <div class="field" style="flex:1;">
+                <label>ZIP 文件名编码（非 ZIP 格式可保持自动）</label>
+                <select id="extract-enc">
+                  <option value="auto" selected>自动检测（UTF-8 / GB18030 / Big5）</option>
+                  <option value="gb18030">GBK / GB18030（简体中文）</option>
+                  <option value="big5">Big5（繁体中文）</option>
+                  <option value="shift_jis">Shift_JIS（日文）</option>
+                </select>
+              </div>
+              <button class="btn btn-primary" id="btn-extract-run" style="align-self:flex-end;">📦 一键解压到文件夹</button>
+            </div>
+            <div id="extract-result"></div>
+          </div>
+
           <div class="grid-2">
             <div class="card" style="margin:0; box-shadow:none;">
               <h3>📦 ZIP 中文文件名乱码修复</h3>
@@ -939,13 +965,13 @@
           <summary style="cursor:pointer; font-weight:600; color:var(--text); user-select:none;">📖 手机快传简单教程与常见连不上排查（点此展开）</summary>
           <div style="margin-top:8px; line-height:1.7; color:var(--text);">
             <div><strong>✅ 怎么连最稳（任选其一，不用装任何手机 App）：</strong></div>
-            <div>1. <b>手机开热点给电脑连</b>（最推荐，几乎无路由器拦截）：电脑连手机热点后点「🚀 开启手机快传」，再用手机相机/微信扫二维码（本机传文件不走手机流量）。</div>
-            <div>2. <b>同连家庭路由器 Wi-Fi</b>：手机和电脑连同一个普通 Wi-Fi（如提示选「专用网络」更好），点「🛡️ 一键放行防火墙」后扫码即可。</div>
-            <div>3. <b>电脑开「Windows 移动热点」</b>：如手机搜不到热点请在电脑热点设置切到 <b>2.4 GHz</b>；若能连上热点却扫不开，看第 2 条排查防火墙。</div>
+            <div>1. <b>手机开热点给电脑连</b>（最稳、几乎无路由器隔离）：电脑连手机热点后点「🚀 开启手机快传」，再用手机相机/微信扫二维码（局域网直传不走手机流量）。</div>
+            <div>2. <b>同连普通路由器 Wi-Fi</b>：手机和电脑连同一个 Wi-Fi，首次使用点一次「🛡️ 一键放行防火墙」后扫码即可。</div>
+            <div>3. <b>电脑开「Windows 移动热点」</b>：如手机搜不到热点请在电脑热点设置切到 <b>2.4 GHz</b>；若能连上却打不开网页，点「🛡️ 一键放行防火墙」即可自动放行并解除公用网络拦截。</div>
             <div style="margin-top:6px;"><strong>⚠️ 扫不开 / 转圈常见原因排查：</strong></div>
-            <div>• <b>校园网 / 公司 Wi-Fi（10.x）隔离</b>：公共 Wi-Fi 常禁止设备互访，改用上面「第 1 种」同连手机热点即可。</div>
-            <div>• <b>电脑移动热点连上但网页打不开</b>：检查「Windows 安全中心 → 防火墙和网络保护 → 公用网络」，确保未勾选「阻止所有传入连接（包括位于允许的应用列表中的应用）」。</div>
-            <div>• <b>开了代理软件（Clash / PopCat 等）</b>：若开启了 TUN / 虚拟网卡模式，请先暂时关闭 TUN 或开启“允许局域网连接”后点「🔄 刷新网卡」。</div>
+            <div>• <b>勾选了“阻止所有传入连接”</b>：若在「Windows 安全中心 → 防火墙和网络保护 → 公用/专用网络」误勾了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，点上方「🛡️ 一键放行防火墙」可自动取消该拦截。</div>
+            <div>• <b>校园网 / 公司 Wi-Fi 设备隔离</b>：部分公共 Wi-Fi 会禁止设备互访，改用上面「第 1 种」手机开热点给电脑连即可秒通。</div>
+            <div>• <b>开了代理软件（Clash / PopCat 等）</b>：若开启了 TUN / 虚拟网卡模式，请暂时关闭 TUN 或允许局域网连接后点「🔄 刷新网卡」。</div>
           </div>
         </details>
 
@@ -996,8 +1022,9 @@
             <h3 style="margin:0;">📥 手机传来的文件（手机 → 电脑）</h3>
             <button class="btn btn-sm" id="btn-share-open-dir">📂 打开快传文件夹</button>
           </div>
-          <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">原画直存本地，收到后可直接点按钮送去视频/图片/PDF工坊继续处理</div>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">原画直存本地，收到后可直接点按钮去视频/图片/PDF工坊继续处理，或直接一键解压压缩包</div>
           <div class="file-list" id="share-rx-list"><div class="empty-tip">手机上传文件后会自动出现在这里</div></div>
+          <div id="share-rx-extract-out"></div>
         </div>
       </div>
 

@@ -1137,6 +1137,11 @@ class TestServerAndTray(unittest.TestCase):
         with mock.patch.object(lan_share.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=cn_fw_bytes)):
             self.assertEqual(lan_share.blocked_all_profiles(), ['Public'])
 
+        cmd_pub = lan_share._build_firewall_elevated_cmd('C:\\python.exe', 18699, ['Public', 'Domain'])
+        self.assertIn('set publicprofile firewallpolicy blockinbound,allowoutbound', cmd_pub)
+        self.assertNotIn('domainprofile', cmd_pub)
+        self.assertNotIn('privateprofile', cmd_pub)
+
         # 3. 端到端启动、口令鉴权、流式上传（中文路径）、Range 下载与关闭释放
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / '快传目录'
@@ -1212,6 +1217,125 @@ class TestServerAndTray(unittest.TestCase):
                 finally:
                     mgr.stop()
                     self.assertFalse(mgr.status(refresh_ips=False)['active'])
+
+    def test_extract_archive_zip_tar_7z_security_and_http_api(self):
+        """验证安全一键解压：GBK ZIP 中文防乱码、Zip Slip/符号链接拦截、TAR.GZ / 7z 解压与 /api/file/extract 权限隔离。"""
+        import io
+        import json
+        import shutil
+        import subprocess
+        import tarfile
+        import threading
+        from urllib.error import HTTPError
+        from urllib.request import ProxyHandler, Request, build_opener
+        import server
+        urlopen = build_opener(ProxyHandler({})).open
+
+        root = Path(__file__).resolve().parent.parent
+        html = (root / 'web' / 'index.html').read_text(encoding='utf-8')
+        js = (root / 'web' / 'app.js').read_text(encoding='utf-8')
+        for eid in ('extract-drop', 'btn-extract-pick', 'btn-extract-run', 'extract-result', 'share-rx-extract-out'):
+            self.assertIn(f'id="{eid}"', html)
+        self.assertIn('/api/file/extract', js)
+        self.assertIn('js-rx-extract', js)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / '解压测试目录'
+            base.mkdir()
+            out_root = base / '输出根'
+            out_root.mkdir()
+
+            # 1. 不存在的文件与不支持的扩展名必须明确报错
+            with self.assertRaises(FileNotFoundError):
+                tools_files.extract_archive(str(base / '缺失.zip'), out_dir=out_root)
+            bad_txt = base / '说明.txt'
+            bad_txt.write_text('hello', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                tools_files.extract_archive(str(bad_txt), out_dir=out_root)
+
+            # 2. 旧版 GBK 编码 ZIP + Zip Slip 越权条目，需自动还原中文且不得逃逸出目标目录
+            gbk_zip = base / '中文资料.zip'
+            gbk_bytes = '文档目录/测试报告.txt'.encode('gb18030')
+
+            class RawZipInfo(zipfile.ZipInfo):
+                def _encodeFilenameFlags(self):
+                    return gbk_bytes, 0
+
+            with zipfile.ZipFile(gbk_zip, 'w') as zf:
+                zf.writestr(RawZipInfo('placeholder.txt'), '你好世界 UTF-8'.encode('utf-8'))
+                zf.writestr('../../outside_evil.txt', b'safe-inside')
+
+            res_zip = tools_files.extract_archive(str(gbk_zip), out_dir=out_root)
+            dest_zip = Path(res_zip['path'])
+            self.assertTrue(dest_zip.is_dir())
+            self.assertEqual(res_zip['files_count'], 2)
+            self.assertGreaterEqual(res_zip['fixed_names'], 1)
+            self.assertTrue((dest_zip / '文档目录' / '测试报告.txt').is_file())
+            self.assertFalse((out_root / 'outside_evil.txt').exists())
+            self.assertFalse((base / 'outside_evil.txt').exists())
+
+            # 3. tar.gz（中文路径 + 符号链接跳过 + .. 路径剥离）
+            tgz = base / '归档包.tar.gz'
+            with tarfile.open(tgz, 'w:gz') as tf:
+                payload = '压缩包文本内容'.encode('utf-8')
+                ti = tarfile.TarInfo('中文子文件夹/日志.txt')
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+                sym = tarfile.TarInfo('恶意软链.txt')
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = 'C:/Windows/win.ini'
+                tf.addfile(sym)
+
+            res_tgz = tools_files.extract_archive(str(tgz), out_dir=out_root)
+            dest_tgz = Path(res_tgz['path'])
+            self.assertEqual(res_tgz['files_count'], 1)
+            self.assertTrue((dest_tgz / '中文子文件夹' / '日志.txt').is_file())
+            self.assertFalse((dest_tgz / '恶意软链.txt').exists())
+
+            # 4. Windows 内置 bsdtar 解压 .7z
+            tar_bin = shutil.which('tar')
+            if tar_bin:
+                src_sub = base / '7z源文件'
+                src_sub.mkdir()
+                (src_sub / '样本.txt').write_text('7z中文内容', encoding='utf-8')
+                seven_z = base / '测试文档.7z'
+                subprocess.run([tar_bin, '-a', '-cf', str(seven_z), '-C', str(src_sub), '样本.txt'], check=True)
+                res_7z = tools_files.extract_archive(str(seven_z), out_dir=out_root)
+                self.assertEqual(res_7z['files_count'], 1)
+                self.assertEqual((Path(res_7z['path']) / '样本.txt').read_text(encoding='utf-8'), '7z中文内容')
+
+            # 5. HTTP /api/file/extract 权限隔离与端到端调用
+            httpd, port = server.create_server(18820)
+            tok = httpd.api_token
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 未授权路径必须 403
+                req_403 = Request(
+                    f'http://127.0.0.1:{port}/api/file/extract',
+                    data=json.dumps({'path': str(gbk_zip)}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json', 'X-Toolbox-Token': tok},
+                )
+                with self.assertRaises(HTTPError) as ctx_403:
+                    urlopen(req_403, timeout=5)
+                self.assertEqual(ctx_403.exception.code, 403)
+
+                # 授权后成功解压到临时输出目录
+                httpd.allowed_paths.add(str(gbk_zip.resolve()).lower())
+                with mock.patch.object(tools_files, 'OUTPUT_DIR', out_root):
+                    req_ok = Request(
+                        f'http://127.0.0.1:{port}/api/file/extract',
+                        data=json.dumps({'path': str(gbk_zip), 'source_encoding': 'auto'}).encode('utf-8'),
+                        headers={'Content-Type': 'application/json', 'X-Toolbox-Token': tok},
+                    )
+                    with urlopen(req_ok, timeout=8) as resp:
+                        self.assertEqual(resp.status, 200)
+                        api_res = json.loads(resp.read().decode('utf-8'))
+                        self.assertEqual(api_res['files_count'], 2)
+                        self.assertTrue(Path(api_res['path']).is_dir())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == '__main__':

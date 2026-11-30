@@ -5,7 +5,7 @@ const PAGE_META = {
   video: ['视频工坊', '编码诊断、转 Win 通用 MP4、压缩、裁剪、旋转、多视频合并、批量截图与字幕互转'],
   image: ['图片工坊', '批量压缩、HEIC/AVIF 格式互转、拼长图与宫格、批量旋转、长图分割与去 EXIF'],
   pdf: ['PDF 工坊', '纯本地 PDF↔Word、合并、拆分、删页、旋转、转图、压缩与 AES-256 加密解锁'],
-  text: ['文本与杂项', '文本统计、JSON、离线二维码、强密码、双向时间戳、批量重命名、乱码修复与文件哈希'],
+  text: ['文本与杂项', '文本统计、JSON、离线二维码、强密码、双向时间戳、批量重命名、压缩包解压/乱码修复与文件哈希'],
   calc: ['计算与换算', '无广告房贷提前还款（等额本息/本金双方案对比）、复利定投、日期推算与色值换算'],
   share: ['手机快传', '手机免装 App，微信/相机扫一扫局域网直传原图、大视频与文字（不走云端）'],
 };
@@ -28,6 +28,7 @@ const state = {
   p2wPath: '',
   w2pPath: '',
   renamePreview: null,
+  extractPath: '',
   zipFixPath: '',
   txtFixPath: '',
   hashData: null,
@@ -127,7 +128,10 @@ function uploadFile(file) {
       }
     };
     xhr.onerror = () => reject(new Error('上传网络异常'));
-    xhr.send(file);
+    Promise.resolve(file.slice(0, 1).arrayBuffer()).then(
+      () => xhr.send(file),
+      () => reject(new Error('无法读取该文件（可能拖入了文件夹或未下载到本地的云盘文件），请先压缩成 ZIP 后再试')),
+    );
   });
 }
 
@@ -215,6 +219,25 @@ function renderResultCard(container, title, filePath, fileName, extraText = '', 
   }
 }
 
+function renderFolderResultCard(container, title, dirPath, dirName, extraText = '', previewItems = []) {
+  if (!container) return;
+  container.innerHTML = `
+    <div class="alert alert-ok" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:14px;">
+      <div style="min-width:0;flex:1;">
+        <strong>✅ ${escHtml(title)}</strong>
+        <div style="font-size:12px;margin-top:2px;word-break:break-all;">${escHtml(dirName)}${extraText ? ' · ' + escHtml(extraText) : ''}</div>
+      </div>
+      <div class="row">
+        <button class="btn btn-sm btn-primary js-open-folder">📂 打开解压文件夹</button>
+      </div>
+    </div>`;
+  container.querySelector('.js-open-folder').onclick = () => openPath(dirPath);
+  if (Array.isArray(previewItems) && previewItems.length) {
+    const more = previewItems.length >= 30 ? '\n…（仅展示前 30 项）' : '';
+    container.insertAdjacentHTML('beforeend', `<div class="code-pre">${escHtml(previewItems.slice(0, 12).join('\n'))}${more}</div>`);
+  }
+}
+
 // ==================== 主题与导航 ====================
 function initTheme() {
   const saved = localStorage.getItem('toolbox-theme');
@@ -294,7 +317,31 @@ function setupDropzone(el, onFiles) {
   el.addEventListener('drop', (e) => {
     e.preventDefault();
     el.classList.remove('dragover');
-    if (e.dataTransfer.files.length) onFiles(Array.from(e.dataTransfer.files));
+    const items = Array.from(e.dataTransfer.items || []);
+    let files = Array.from(e.dataTransfer.files || []);
+    let skippedDirs = 0;
+    if (items.length && typeof items[0].webkitGetAsEntry === 'function') {
+      const validFiles = [];
+      for (const item of items) {
+        if (item.kind !== 'file') continue;
+        const entry = item.webkitGetAsEntry();
+        if (entry && entry.isDirectory) {
+          skippedDirs++;
+          continue;
+        }
+        const f = item.getAsFile();
+        if (f) validFiles.push(f);
+      }
+      if (validFiles.length || skippedDirs) files = validFiles;
+    }
+    if (skippedDirs > 0) {
+      const tip = files.length
+        ? '已跳过拖入的文件夹（浏览器不支持直传目录），仅导入其中的文件'
+        : '浏览器不支持直接拖入或发送整个文件夹：请先右键压缩为 ZIP，或打开文件夹全选文件后再拖入';
+      toast(tip);
+      if (!files.length) return;
+    }
+    if (files.length) onFiles(files);
   });
 }
 
@@ -1369,9 +1416,71 @@ $('#btn-rn-exec').onclick = async () => {
   }
 };
 
+// 压缩包安全一键解压
+function setExtractFile(path, name, size) {
+  if (state.extractPath && state.extractPath !== path && state.extractPath !== state.zipFixPath) {
+    releaseTempUploads([state.extractPath]);
+  }
+  state.extractPath = path;
+  $('#extract-meta').textContent = size ? `${name}（${fmtBytes(size)}）` : name;
+  $('#btn-extract-clear').style.display = 'inline-flex';
+  $('#extract-result').innerHTML = '';
+}
+$('#btn-extract-pick').onclick = async (e) => {
+  e.stopPropagation();
+  try {
+    const res = await api('/api/pick-files', {
+      title: '选择要解压的压缩包',
+      filetypes: [['压缩包文件', '*.zip;*.7z;*.rar;*.tar;*.tgz;*.tar.gz;*.tbz2;*.tar.bz2;*.txz;*.tar.xz;*.tar.zst'], ['所有文件', '*.*']],
+      multiple: false,
+    });
+    if (res.files.length) setExtractFile(res.files[0], res.files[0].split(/[\\/]/).pop(), 0);
+  } catch (err) { toast(err.message); }
+};
+$('#btn-extract-clear').onclick = (e) => {
+  e.stopPropagation();
+  if (state.extractPath && state.extractPath !== state.zipFixPath) {
+    releaseTempUploads([state.extractPath]);
+  }
+  state.extractPath = '';
+  $('#extract-meta').textContent = '';
+  $('#btn-extract-clear').style.display = 'none';
+  $('#extract-result').innerHTML = '';
+};
+setupDropzone($('#extract-drop'), async (files) => {
+  try {
+    const up = await uploadFile(files[0]);
+    setExtractFile(up.path, up.name, up.size);
+  } catch (err) { toast(err.message); }
+});
+bindAsyncBtn('#btn-extract-run', async () => {
+  if (!state.extractPath) return toast('请先选择压缩包');
+  $('#extract-result').innerHTML = '';
+  try {
+    toast('正在安全解压压缩包…');
+    const res = await api('/api/file/extract', {
+      path: state.extractPath,
+      source_encoding: $('#extract-enc').value,
+    });
+    const fixNote = res.fixed_names ? ` · 自动修正 ${res.fixed_names} 个中文文件名` : '';
+    renderFolderResultCard(
+      $('#extract-result'),
+      '压缩包解压完成',
+      res.path,
+      res.name,
+      `共 ${res.files_count} 个文件 · ${fmtBytes(res.total_bytes)}${fixNote}`,
+      res.preview || [],
+    );
+    toast(`已解压 ${res.files_count} 个文件到「${res.name}」`);
+  } catch (e) {
+    $('#extract-result').innerHTML = `<div class="alert alert-err" style="margin-top:10px;">❌ ${escHtml(e.message)}</div>`;
+    toast(e.message);
+  }
+});
+
 // ZIP 中文文件名乱码修复
 function setZipFixFile(path, name, size) {
-  if (state.zipFixPath && state.zipFixPath !== path) releaseTempUploads([state.zipFixPath]);
+  if (state.zipFixPath && state.zipFixPath !== path && state.zipFixPath !== state.extractPath) releaseTempUploads([state.zipFixPath]);
   state.zipFixPath = path;
   $('#zipfix-meta').textContent = size ? `${name}（${fmtBytes(size)}）` : name;
   $('#btn-zipfix-clear').style.display = 'inline-flex';
@@ -1386,7 +1495,9 @@ $('#btn-zipfix-pick').onclick = async (e) => {
 };
 $('#btn-zipfix-clear').onclick = (e) => {
   e.stopPropagation();
-  releaseTempUploads([state.zipFixPath]);
+  if (state.zipFixPath && state.zipFixPath !== state.extractPath) {
+    releaseTempUploads([state.zipFixPath]);
+  }
   state.zipFixPath = '';
   $('#zipfix-meta').textContent = '';
   $('#btn-zipfix-clear').style.display = 'none';
@@ -2084,6 +2195,7 @@ const EXT_GROUPS = {
   pdf: new Set(['pdf']),
   word: new Set(['docx', 'doc']),
   zip: new Set(['zip']),
+  archive: new Set(['7z', 'rar', 'tar', 'tgz', 'gz', 'bz2', 'tbz2', 'xz', 'txz', 'zst', 'tzst']),
   textfile: new Set(['txt', 'csv', 'lrc', 'log', 'json', 'xml', 'html', 'htm', 'md', 'ini', 'yaml', 'yml']),
 };
 
@@ -2255,10 +2367,22 @@ async function smartRouteEntries(entries) {
 
   if (kind === 'zip') {
     const f = entries[0];
+    setExtractFile(f.path, f.name, f.size || 0);
     setZipFixFile(f.path, f.name, f.size || 0);
     activatePanel('text');
     activateSubtab('text', 't-fix');
-    setSmartHint(`⚡ 已识别 ZIP 压缩包「${f.name}」→ 已带入「ZIP 中文文件名乱码修复」`, [
+    setSmartHint(`⚡ 已识别 ZIP 压缩包「${f.name}」→ 可直接点「📦 一键解压到文件夹」，或下方修复文件名编码`, [
+      { label: '改为「计算文件哈希」', onClick: () => { activateSubtab('text', 't-hash'); runFileHash(f.path); } },
+    ]);
+    return;
+  }
+
+  if (kind === 'archive') {
+    const f = entries[0];
+    setExtractFile(f.path, f.name, f.size || 0);
+    activatePanel('text');
+    activateSubtab('text', 't-fix');
+    setSmartHint(`⚡ 已识别压缩包「${f.name}」→ 已带入「压缩包安全一键解压」`, [
       { label: '改为「计算文件哈希」', onClick: () => { activateSubtab('text', 't-hash'); runFileHash(f.path); } },
     ]);
     return;
@@ -2512,9 +2636,9 @@ function renderShareSharedFiles(items) {
   }
   box.innerHTML = items.map((it) => `
     <div class="file-item">
-      <div class="row" style="gap:8px; min-width:0; flex:1;">
+      <div class="row" style="gap:8px; min-width:0; flex:1 1 200px; flex-wrap:nowrap;">
         ${it.is_image ? `<img class="thumb-mini" src="${previewUrl(it.path)}" alt="">` : ''}
-        <div style="min-width:0; word-break:break-all;"><strong>${escHtml(it.name)}</strong> <span class="meta">${fmtBytes(it.size)}</span></div>
+        <div style="min-width:0; overflow-wrap:anywhere;"><strong>${escHtml(it.name)}</strong> <span class="meta">${fmtBytes(it.size)}</span></div>
       </div>
       <div class="item-actions">
         <button class="btn btn-sm js-share-del" data-id="${escHtml(it.id)}" data-path="${escHtml(it.path)}">移除</button>
@@ -2550,6 +2674,7 @@ function renderShareRxFiles(items) {
   box.innerHTML = '';
   items.forEach((it) => {
     const kind = classifyExt(it.name);
+    const isArchive = (kind === 'zip' || kind === 'archive');
     let jumpLabel = '';
     if (kind === 'video') jumpLabel = '🎬 去视频工坊';
     else if (kind === 'image') jumpLabel = '🖼️ 去图片工坊';
@@ -2560,20 +2685,49 @@ function renderShareRxFiles(items) {
     const row = document.createElement('div');
     row.className = 'file-item';
     row.innerHTML = `
-      <div class="row" style="gap:8px; min-width:0; flex:1;">
+      <div class="row" style="gap:8px; min-width:0; flex:1 1 200px; flex-wrap:nowrap;">
         ${it.is_image ? `<img class="thumb-mini" src="${previewUrl(it.path)}" alt="">` : ''}
-        <div style="min-width:0; word-break:break-all;">
+        <div style="min-width:0; overflow-wrap:anywhere;">
           <strong>${escHtml(it.name)}</strong>
           <div class="meta">${fmtBytes(it.size)} · ${escHtml(it.time_str || '')}</div>
         </div>
       </div>
       <div class="item-actions">
-        ${jumpLabel ? `<button class="btn btn-sm btn-primary js-rx-jump">${escHtml(jumpLabel)}</button>` : ''}
+        ${isArchive ? '<button class="btn btn-sm btn-primary js-rx-extract">📦 一键解压</button>' : ''}
+        ${jumpLabel ? `<button class="btn btn-sm ${isArchive ? '' : 'btn-primary'} js-rx-jump">${escHtml(jumpLabel)}</button>` : ''}
         <button class="btn btn-sm js-rx-open">📂 定位</button>
       </div>`;
     const thumb = row.querySelector('.thumb-mini');
     if (thumb) thumb.addEventListener('error', () => { thumb.style.display = 'none'; });
     row.querySelector('.js-rx-open').onclick = () => openPath(it.path);
+    const extractBtn = row.querySelector('.js-rx-extract');
+    if (extractBtn) {
+      extractBtn.onclick = async () => {
+        const outBox = $('#share-rx-extract-out');
+        extractBtn.disabled = true;
+        extractBtn.textContent = '解压中…';
+        try {
+          toast(`正在解压「${it.name}」…`);
+          const res = await api('/api/file/extract', { path: it.path, source_encoding: 'auto' });
+          const fixNote = res.fixed_names ? ` · 自动修正 ${res.fixed_names} 个中文文件名` : '';
+          renderFolderResultCard(
+            outBox,
+            `已解压「${it.name}」`,
+            res.path,
+            res.name,
+            `共 ${res.files_count} 个文件 · ${fmtBytes(res.total_bytes)}${fixNote}`,
+            res.preview || [],
+          );
+          toast(`已解压 ${res.files_count} 个文件到「${res.name}」`);
+        } catch (err) {
+          if (outBox) outBox.innerHTML = `<div class="alert alert-err" style="margin-top:10px;">❌ ${escHtml(err.message)}</div>`;
+          toast(err.message);
+        } finally {
+          extractBtn.disabled = false;
+          extractBtn.textContent = '📦 一键解压';
+        }
+      };
+    }
     const jumpBtn = row.querySelector('.js-rx-jump');
     if (jumpBtn) {
       jumpBtn.onclick = () => smartRouteEntries([{ path: it.path, name: it.name, size: it.size }]);
@@ -2675,25 +2829,25 @@ function applyShareStatus(st) {
         fwBadge.textContent = '⚠️ 公用网络强拦截';
         if (fwTip) {
           fwTip.className = 'alert alert-warn';
-          fwTip.textContent = '⚠️ 移动热点走 Windows「公用网络」，但你的公用网络开启了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，会让放行规则失效。可到「Windows 安全中心 → 防火墙和网络保护 → 公用网络」取消勾选该项，或让手机和电脑同连一个手机热点/Wi-Fi（切到普通 WLAN IP）。';
+          fwTip.textContent = '⚠️ Windows「公用网络」勾选了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，会让移动热点被拦截。直接点上方「🛡️ 一键放行防火墙」即可自动解除，或让手机开热点给电脑连。';
         }
-      } else if (!isHotspot && privBlocked) {
+      } else if (!isHotspot && (privBlocked || pubBlocked)) {
+        const profText = [pubBlocked ? '公用网络' : '', privBlocked ? '专用网络' : ''].filter(Boolean).join(' / ');
         fwBadge.className = 'badge badge-warn';
-        fwBadge.textContent = '⚠️ 专用网络强拦截';
+        fwBadge.textContent = `⚠️ ${profText}强拦截`;
         if (fwTip) {
           fwTip.className = 'alert alert-warn';
-          fwTip.textContent = '⚠️ 你的 Windows「专用网络」开启了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，请到「Windows 安全中心 → 防火墙和网络保护 → 专用网络」取消勾选。';
+          fwTip.textContent = `⚠️ 你的 Windows「${profText}」开启了「阻止所有传入连接（包括位于允许的应用列表中的应用）」，请点上方「🛡️ 一键放行防火墙」自动解除（或到 Windows 安全中心取消勾选）。`;
         }
       } else {
         fwBadge.className = 'badge badge-ok';
         fwBadge.textContent = '🛡️ 防火墙已放行';
         if (fwTip) {
+          fwTip.className = 'alert alert-ok';
           if (st.selected_ip && st.selected_ip.startsWith('10.')) {
-            fwTip.className = 'alert alert-warn';
-            fwTip.textContent = '✅ 已放行防火墙（当前 10.x 在同热点或无隔离路由器下可直接使用；若是校园/公司隔离 Wi-Fi 扫不开，推荐让双方同连一个手机热点' + (pubBlocked ? '；注：公用网络勾选了全拦截，若用电脑移动热点需先在 Windows 安全中心取消勾选' : '') + '）。';
+            fwTip.textContent = '✅ 已放行 Windows 防火墙（手机开热点或普通 Wi-Fi 下可直接微信/相机扫码连接；仅部分校园网/公司 Wi-Fi 会禁止设备互访，扫不开时可改用手机开热点）。';
           } else {
-            fwTip.className = 'alert alert-ok';
-            fwTip.textContent = '✅ 已放行 Windows 防火墙，手机与电脑在同一局域网/热点下可直接扫码连接。';
+            fwTip.textContent = '✅ 已放行 Windows 防火墙，手机与电脑在同一局域网/热点下可直接微信/相机扫码连接。';
           }
         }
       }
@@ -2770,11 +2924,16 @@ bindAsyncBtn('#btn-share-fw', async () => {
     toast('请在弹出的系统授权框中点击「是」…');
     const res = await api('/api/share/firewall', {});
     await refreshShareStatus(true);
+    const leftBlocked = (res.blocked_profiles || []).filter((p) => p === 'Public' || p === 'Private');
     if (res.cancelled) {
       setShareError('已取消系统管理员授权，暂未写入防火墙放行规则。若手机打不开，请再点一次「🛡️ 一键放行防火墙」并点「是」。');
       toast('已取消授权');
-    } else if (res.allowed) toast('防火墙已为 DeskKit 放行，手机可直接扫码连入');
-    else {
+    } else if (res.allowed && leftBlocked.length === 0) {
+      toast('防火墙已放行并解除全拦截限制，手机可直接扫码连入');
+    } else if (res.allowed) {
+      setShareError(`规则已添加，但 Windows「${leftBlocked.join('/')}」仍开启了「阻止所有传入连接」，请在 Windows 安全中心取消勾选。`);
+      toast('规则已放行，请留意上方提示');
+    } else {
       setShareError('未检测到完整放行规则（可能是安全软件拦截或授权未生效），请重试授权。');
       toast('未检测到放行规则，如连接受阻请重试授权');
     }

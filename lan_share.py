@@ -300,19 +300,35 @@ class _SHELLEXECUTEINFOW(ctypes.Structure):
     ]
 
 
+def _build_firewall_elevated_cmd(prog, port_end, blocked_profiles=()):
+    """构建提权防火墙配置命令：写入程序与端口放行规则，并解除阻塞规则的公用/专用全拦截策略。"""
+    port_rule = f'{FIREWALL_RULE_NAME}-Port'
+    cmds = [
+        f'netsh advfirewall firewall delete rule name="{FIREWALL_RULE_NAME}" >nul 2>&1',
+        f'netsh advfirewall firewall delete rule name="{port_rule}" >nul 2>&1',
+        (
+            f'netsh advfirewall firewall add rule name="{FIREWALL_RULE_NAME}" '
+            f'dir=in action=allow program="{prog}" enable=yes profile=any'
+        ),
+        (
+            f'netsh advfirewall firewall add rule name="{port_rule}" '
+            f'dir=in action=allow protocol=TCP localport={SHARE_PORT_START}-{port_end} enable=yes profile=any'
+        ),
+    ]
+    profile_map = {'Public': 'publicprofile', 'Private': 'privateprofile'}
+    for prof in (blocked_profiles or ()):
+        netsh_prof = profile_map.get(prof)
+        if netsh_prof:
+            cmds.append(f'netsh advfirewall set {netsh_prof} firewallpolicy blockinbound,allowoutbound')
+    return ' & '.join(cmds)
+
+
 def allow_firewall_rule():
-    """请求 UAC 授权为当前程序与快传端口添加 Windows 防火墙入站规则（仅放行本功能，不关系统总防火墙）。"""
+    """请求 UAC 授权放行当前程序与快传端口，并顺带解除 Windows 公用/专用网络「阻止所有传入连接」总闸（保持防火墙开启）。"""
     prog = str(Path(sys.executable).resolve())
     port_end = SHARE_PORT_START + SHARE_PORT_SPAN - 1
-    port_rule = f'{FIREWALL_RULE_NAME}-Port'
-    ps_cmd = (
-        f'netsh advfirewall firewall delete rule name="{FIREWALL_RULE_NAME}" >nul 2>&1 & '
-        f'netsh advfirewall firewall delete rule name="{port_rule}" >nul 2>&1 & '
-        f'netsh advfirewall firewall add rule name="{FIREWALL_RULE_NAME}" '
-        f'dir=in action=allow program="{prog}" enable=yes profile=any & '
-        f'netsh advfirewall firewall add rule name="{port_rule}" '
-        f'dir=in action=allow protocol=TCP localport={SHARE_PORT_START}-{port_end} enable=yes profile=any'
-    )
+    blocked = blocked_all_profiles()
+    ps_cmd = _build_firewall_elevated_cmd(prog, port_end, blocked)
     shell32 = ctypes.WinDLL('shell32', use_last_error=True)
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
@@ -333,7 +349,7 @@ def allow_firewall_rule():
     if not shell32.ShellExecuteExW(ctypes.byref(sei)):
         err = ctypes.get_last_error()
         if err == 1223:      # ERROR_CANCELLED：用户在 UAC 弹窗点击了取消
-            return {'allowed': firewall_rule_exists(), 'cancelled': True}
+            return {'allowed': firewall_rule_exists(), 'cancelled': True, 'blocked_profiles': blocked}
         raise OSError(f'请求管理员授权失败 (错误码 {err})')
 
     if sei.hProcess:
@@ -341,7 +357,7 @@ def allow_firewall_rule():
             kernel32.WaitForSingleObject(sei.hProcess, 15000)
         finally:
             kernel32.CloseHandle(sei.hProcess)
-    return {'allowed': firewall_rule_exists(), 'cancelled': False}
+    return {'allowed': firewall_rule_exists(), 'cancelled': False, 'blocked_profiles': blocked_all_profiles()}
 
 
 class _LanHandler(BaseHTTPRequestHandler):
